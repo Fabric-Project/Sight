@@ -60,3 +60,11 @@ fastlane/report.xml
 fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
+
+## Swift Package Manager build output
+.build/
+.swiftpm/
+DerivedData/
+
+## macOS
+.DS_Store

@@ -1,0 +1,644 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXAggregateTarget section */
+		51C47000000000000000000B /* Install Sight */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = 51C47000000000000000001C /* Build configuration list for PBXAggregateTarget "Install Sight" */;
+			buildPhases = (
+				51C470000000000000000014 /* Install Plugin */,
+			);
+			dependencies = (
+				51C470000000000000000016 /* PBXTargetDependency */,
+			);
+			name = "Install Sight";
+			productName = "Install Sight";
+		};
+/* End PBXAggregateTarget section */
+
+/* Begin PBXBuildFile section */
+		51C470000000000000000025 /* Compute in Resources */ = {isa = PBXBuildFile; fileRef = 51C470000000000000000006 /* Compute */; };
+		51C470000000000000000026 /* Compute in Resources */ = {isa = PBXBuildFile; fileRef = 51C470000000000000000006 /* Compute */; };
+		51C47000000000000000002A /* Fabric in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000028 /* Fabric */; };
+		51C47000000000000000002B /* Fabric in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000029 /* Fabric */; };
+		51C47000000000000000002F /* MPSMediaPipe in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000002D /* MPSMediaPipe */; };
+		51C470000000000000000030 /* MPSMediaPipe in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000002E /* MPSMediaPipe */; };
+		51C470000000000000000034 /* MPSZipDepth in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000032 /* MPSZipDepth */; };
+		51C470000000000000000035 /* MPSZipDepth in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000033 /* MPSZipDepth */; };
+		51C470000000000000000039 /* MPSEfficientTAM in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000037 /* MPSEfficientTAM */; };
+		51C47000000000000000003A /* MPSEfficientTAM in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000038 /* MPSEfficientTAM */; };
+		51C47000000000000000003E /* MPSTAPNextPlusPlus in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000003C /* MPSTAPNextPlusPlus */; };
+		51C47000000000000000003F /* MPSTAPNextPlusPlus in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000003D /* MPSTAPNextPlusPlus */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		51C470000000000000000015 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 51C470000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 51C470000000000000000009;
+			remoteInfo = Sight;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		51C470000000000000000006 /* Compute */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Compute; sourceTree = "<group>"; };
+		51C470000000000000000007 /* Sight.fabricplugin */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = Sight.fabricplugin; sourceTree = BUILT_PRODUCTS_DIR; };
+		51C470000000000000000008 /* SightTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SightTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		51C47000000000000000000C /* Exceptions for "Sight" folder in "Sight" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 51C470000000000000000009 /* Sight */;
+		};
+		51C47000000000000000000D /* Exceptions for "Sight" folder in "SightTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 51C47000000000000000000A /* SightTests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		51C470000000000000000004 /* Sight */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				51C47000000000000000000C /* Exceptions for "Sight" folder in "Sight" target */,
+				51C47000000000000000000D /* Exceptions for "Sight" folder in "SightTests" target */,
+			);
+			path = Sight;
+			sourceTree = "<group>";
+		};
+		51C470000000000000000005 /* SightTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = SightTests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		51C47000000000000000000F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51C47000000000000000002A /* Fabric in Frameworks */,
+				51C47000000000000000002F /* MPSMediaPipe in Frameworks */,
+				51C470000000000000000034 /* MPSZipDepth in Frameworks */,
+				51C470000000000000000039 /* MPSEfficientTAM in Frameworks */,
+				51C47000000000000000003E /* MPSTAPNextPlusPlus in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51C470000000000000000012 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51C47000000000000000002B /* Fabric in Frameworks */,
+				51C470000000000000000030 /* MPSMediaPipe in Frameworks */,
+				51C470000000000000000035 /* MPSZipDepth in Frameworks */,
+				51C47000000000000000003A /* MPSEfficientTAM in Frameworks */,
+				51C47000000000000000003F /* MPSTAPNextPlusPlus in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		51C470000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				51C470000000000000000004 /* Sight */,
+				51C470000000000000000006 /* Compute */,
+				51C470000000000000000005 /* SightTests */,
+				51C470000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		51C470000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				51C470000000000000000007 /* Sight.fabricplugin */,
+				51C470000000000000000008 /* SightTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		51C470000000000000000009 /* Sight */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51C47000000000000000001A /* Build configuration list for PBXNativeTarget "Sight" */;
+			buildPhases = (
+				51C47000000000000000000E /* Sources */,
+				51C47000000000000000000F /* Frameworks */,
+				51C470000000000000000010 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				51C470000000000000000004 /* Sight */,
+			);
+			name = Sight;
+			packageProductDependencies = (
+				51C470000000000000000028 /* Fabric */,
+				51C47000000000000000002D /* MPSMediaPipe */,
+				51C470000000000000000032 /* MPSZipDepth */,
+				51C470000000000000000037 /* MPSEfficientTAM */,
+				51C47000000000000000003C /* MPSTAPNextPlusPlus */,
+			);
+			productName = Sight;
+			productReference = 51C470000000000000000007 /* Sight.fabricplugin */;
+			productType = "com.apple.product-type.bundle";
+		};
+		51C47000000000000000000A /* SightTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51C47000000000000000001B /* Build configuration list for PBXNativeTarget "SightTests" */;
+			buildPhases = (
+				51C470000000000000000011 /* Sources */,
+				51C470000000000000000012 /* Frameworks */,
+				51C470000000000000000013 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				51C470000000000000000004 /* Sight */,
+				51C470000000000000000005 /* SightTests */,
+			);
+			name = SightTests;
+			packageProductDependencies = (
+				51C470000000000000000029 /* Fabric */,
+				51C47000000000000000002E /* MPSMediaPipe */,
+				51C470000000000000000033 /* MPSZipDepth */,
+				51C470000000000000000038 /* MPSEfficientTAM */,
+				51C47000000000000000003D /* MPSTAPNextPlusPlus */,
+			);
+			productName = SightTests;
+			productReference = 51C470000000000000000008 /* SightTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		51C470000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2610;
+				LastUpgradeCheck = 2610;
+				TargetAttributes = {
+					51C470000000000000000009 = {
+						CreatedOnToolsVersion = 26.1.1;
+					};
+					51C47000000000000000000A = {
+						CreatedOnToolsVersion = 26.1.1;
+					};
+				};
+			};
+			buildConfigurationList = 51C470000000000000000019 /* Build configuration list for PBXProject "Sight" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 51C470000000000000000002;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				51C470000000000000000027 /* XCLocalSwiftPackageReference "../../Fabric" */,
+				51C47000000000000000002C /* XCLocalSwiftPackageReference "../../MPS-MediaPipe" */,
+				51C470000000000000000031 /* XCLocalSwiftPackageReference "../../MPS-ZipDepth" */,
+				51C470000000000000000036 /* XCLocalSwiftPackageReference "../../MPS-EfficientTAM" */,
+				51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 51C470000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				51C470000000000000000009 /* Sight */,
+				51C47000000000000000000A /* SightTests */,
+				51C47000000000000000000B /* Install Sight */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		51C470000000000000000010 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51C470000000000000000025 /* Compute in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51C470000000000000000013 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51C470000000000000000026 /* Compute in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		51C470000000000000000014 /* Install Plugin */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Install Plugin";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\n\nPLUGIN_NAME=\"Sight.fabricplugin\"\nSOURCE_PLUGIN=\"${BUILT_PRODUCTS_DIR}/${PLUGIN_NAME}\"\nINSTALL_DIR=\"${HOME}/Library/Application Support/Fabric/Plugins\"\nDESTINATION_PLUGIN=\"${INSTALL_DIR}/${PLUGIN_NAME}\"\n\nif [ ! -d \"${SOURCE_PLUGIN}\" ]; then\n    echo \"Missing built plugin at ${SOURCE_PLUGIN}\" >&2\n    exit 1\nfi\n\nmkdir -p \"${INSTALL_DIR}\"\nrm -rf \"${DESTINATION_PLUGIN}\"\nditto \"${SOURCE_PLUGIN}\" \"${DESTINATION_PLUGIN}\"\n\necho \"Installed ${PLUGIN_NAME} to ${INSTALL_DIR}\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		51C47000000000000000000E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51C470000000000000000011 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		51C470000000000000000016 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 51C470000000000000000009 /* Sight */;
+			targetProxy = 51C470000000000000000015 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		51C47000000000000000001D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		51C47000000000000000001E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		51C47000000000000000001F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = SHG3AW6YV7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sight/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Bundles";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = graphics.fabric.sight;
+				PRODUCT_MODULE_NAME = Sight;
+				PRODUCT_NAME = Sight;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				WRAPPER_EXTENSION = fabricplugin;
+			};
+			name = Debug;
+		};
+		51C470000000000000000020 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = SHG3AW6YV7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sight/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Bundles";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = graphics.fabric.sight;
+				PRODUCT_MODULE_NAME = Sight;
+				PRODUCT_NAME = Sight;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				WRAPPER_EXTENSION = fabricplugin;
+			};
+			name = Release;
+		};
+		51C470000000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = SHG3AW6YV7;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = graphics.fabric.sight.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		51C470000000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = SHG3AW6YV7;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = graphics.fabric.sight.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		51C470000000000000000023 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		51C470000000000000000024 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		51C470000000000000000019 /* Build configuration list for PBXProject "Sight" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51C47000000000000000001D /* Debug */,
+				51C47000000000000000001E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51C47000000000000000001A /* Build configuration list for PBXNativeTarget "Sight" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51C47000000000000000001F /* Debug */,
+				51C470000000000000000020 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51C47000000000000000001B /* Build configuration list for PBXNativeTarget "SightTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51C470000000000000000021 /* Debug */,
+				51C470000000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51C47000000000000000001C /* Build configuration list for PBXAggregateTarget "Install Sight" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51C470000000000000000023 /* Debug */,
+				51C470000000000000000024 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		51C470000000000000000027 /* XCLocalSwiftPackageReference "../../Fabric" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Fabric;
+		};
+		51C47000000000000000002C /* XCLocalSwiftPackageReference "../../MPS-MediaPipe" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../MPS-MediaPipe";
+		};
+		51C470000000000000000031 /* XCLocalSwiftPackageReference "../../MPS-ZipDepth" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../MPS-ZipDepth";
+		};
+		51C470000000000000000036 /* XCLocalSwiftPackageReference "../../MPS-EfficientTAM" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../MPS-EfficientTAM";
+		};
+		51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../MPS-TAPNextPlusPlus";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		51C470000000000000000028 /* Fabric */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000027 /* XCLocalSwiftPackageReference "../../Fabric" */;
+			productName = Fabric;
+		};
+		51C470000000000000000029 /* Fabric */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000027 /* XCLocalSwiftPackageReference "../../Fabric" */;
+			productName = Fabric;
+		};
+		51C47000000000000000002D /* MPSMediaPipe */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C47000000000000000002C /* XCLocalSwiftPackageReference "../../MPS-MediaPipe" */;
+			productName = MPSMediaPipe;
+		};
+		51C47000000000000000002E /* MPSMediaPipe */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C47000000000000000002C /* XCLocalSwiftPackageReference "../../MPS-MediaPipe" */;
+			productName = MPSMediaPipe;
+		};
+		51C470000000000000000032 /* MPSZipDepth */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000031 /* XCLocalSwiftPackageReference "../../MPS-ZipDepth" */;
+			productName = MPSZipDepth;
+		};
+		51C470000000000000000033 /* MPSZipDepth */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000031 /* XCLocalSwiftPackageReference "../../MPS-ZipDepth" */;
+			productName = MPSZipDepth;
+		};
+		51C470000000000000000037 /* MPSEfficientTAM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000036 /* XCLocalSwiftPackageReference "../../MPS-EfficientTAM" */;
+			productName = MPSEfficientTAM;
+		};
+		51C470000000000000000038 /* MPSEfficientTAM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000036 /* XCLocalSwiftPackageReference "../../MPS-EfficientTAM" */;
+			productName = MPSEfficientTAM;
+		};
+		51C47000000000000000003C /* MPSTAPNextPlusPlus */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */;
+			productName = MPSTAPNextPlusPlus;
+		};
+		51C47000000000000000003D /* MPSTAPNextPlusPlus */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */;
+			productName = MPSTAPNextPlusPlus;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 51C470000000000000000001 /* Project object */;
+}
