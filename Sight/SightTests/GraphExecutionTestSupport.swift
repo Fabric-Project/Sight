@@ -6,7 +6,7 @@ import MetalPerformanceShaders
 import Satin
 
 /// Copied from Fabric's Tests/GraphExecutionTestSupport.swift, with command buffers
-/// wrapped in MPSCommandBuffer as the host does.
+/// created through the renderer, preserving its MPS continuation ownership.
 ///
 /// Shared failure type for the graph-execution-oriented test suites (Graph Execution, Routing
 /// Nodes, Consolidated Numeric Nodes, Dictionary Ports, Graph Export Renderer). Each suite used
@@ -180,12 +180,10 @@ final class GraphExecutionTestHarness
 
         let graphRenderer = self.graphRenderer(for: graph)
 
-        // Wrapped once, as GraphRenderer.preDraw() and GraphExportRenderer do:
-        // nodes are promised an MPSCommandBuffer.
-        guard let rawCommandBuffer = graphRenderer.commandQueue.makeCommandBuffer() else {
+        // The renderer owns the stable MPS wrapper and continuation lifetimes. Never re-wrap it.
+        guard let commandBuffer = graphRenderer.makeCommandBuffer() else {
             throw GraphExecutionTestFailure("Failed to create command buffer")
         }
-        let commandBuffer = MPSCommandBuffer(commandBuffer: rawCommandBuffer)
 
         if drawScene {
             try graphRenderer.executeAndDraw(
@@ -237,10 +235,9 @@ final class GraphExecutionTestHarness
     func execute(_ node: Node) throws
     {
         let descriptor = MTLRenderPassDescriptor()
-        guard let rawCommandBuffer = renderer.commandQueue.makeCommandBuffer() else {
+        guard let commandBuffer = renderer.makeCommandBuffer() else {
             throw GraphExecutionTestFailure("Failed to create command buffer")
         }
-        let commandBuffer = MPSCommandBuffer(commandBuffer: rawCommandBuffer)
 
         try node.execute(
             renderer: renderer,

@@ -235,7 +235,7 @@ public class MediaPipeSelfieSegmentationNode: Node
         commandBuffer.pushDebugGroup("MediaPipe Selfie Segmentation")
         defer { commandBuffer.popDebugGroup() }
 
-        let cropBuffer = try preprocessor.encode(
+        let cropBuffer = try MPSFrameEncoding.crop(preprocessor: preprocessor,
             texture: inputImage.texture,
             textureTransform: inputImage.textureTransform,
             centerNormalizedBottomLeft: MediaPipeSelfieSegmentation.fullFrameCenter,
@@ -244,17 +244,13 @@ public class MediaPipeSelfieSegmentationNode: Node
             commandBuffer: commandBuffer
         )
 
-        // Drops this frame's mask (never calls outputSegmentationMask.send(), so
-        // downstream nodes keep whatever was last sent) instead of blocking if
-        // all in-flight slots are already busy -- matches ZipDepthNode and every
-        // other MediaPipe node's own no-backlog semantics.
         guard let frameCommandBuffer = commandBuffer as? MPSCommandBuffer else
         {
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe Selfie Segmentation requires Fabric's per-frame MPSCommandBuffer")
         }
         guard try model.encode(inputBuffer: cropBuffer, outputBuffers: [maskOutputBuffer], commandBuffer: frameCommandBuffer) else
         {
-            return
+            throw FabricError(.execution(.gpu), severity: .recoverable, message: "Model did not encode the requested invocation")
         }
 
         try maskProjector.encode(

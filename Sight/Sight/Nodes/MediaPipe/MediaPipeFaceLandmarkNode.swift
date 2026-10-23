@@ -63,7 +63,7 @@ public struct MediaPipeFaceLandmarkOutputSettings: Codable, Equatable
 /// Regions/Rotations (Iterator Info + an Array Index Value node picking
 /// Regions[i]/Rotations[i] per iteration; an Array Append/Queue node
 /// collects each iteration's Landmarks back into an array). Running inside
-/// an Iterator automatically forces synchronous inference and bypasses
+/// an Iterator preserves the selected timing and bypasses
 /// smoothing for that execute() call — an Iterator re-executes this same
 /// node instance N times sequentially within one frame, so the async
 /// path's later-arriving completion and the one shared smoothing filter
@@ -152,6 +152,25 @@ public class MediaPipeFaceLandmarkNode: Node
 
     public private(set) var modelPrecision: MPSModelPrecision = .highQuality
     public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
+    private typealias DecodedInferenceResult = (landmarks: [simd_float3], region: simd_float4)
+    private struct RecordedInferenceResult {
+        let value: DecodedInferenceResult
+        let presentationSize: simd_float2
+    }
+    private var lastInferenceSize = simd_float2(repeating: 1)
+    private var needsInference = true
+    override public var isDirty: Bool {
+        get { super.isDirty || needsInference }
+        set { } // Node owns its input dirty flag.
+    }
+
+    private func applyReadbackResult(_ recorded: RecordedInferenceResult) {
+        self.lastInferenceSize = recorded.presentationSize
+        let result = recorded.value
+        self.lastLandmarks = result.landmarks
+        self.lastRegion = result.region
+    }
+
     public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
     private var preparedExecution: MPSModelExecution?
 
@@ -322,6 +341,8 @@ public class MediaPipeFaceLandmarkNode: Node
     private func apply(inferenceTiming: MPSInferenceTiming)
     {
         guard inferenceTiming != self.inferenceTiming else { return }
+        self.cancelPendingCompletions()
+        self.needsInference = true
         self.inferenceTiming = inferenceTiming
         self.markDirty()
     }
@@ -366,12 +387,10 @@ public class MediaPipeFaceLandmarkNode: Node
     /// GPU-resident destinations for MediaPipeMPSGraph.encode()'s output
     /// tensors -- .storageModeShared so the completion handler can read them
     /// back without a CPU round-trip through submit().
-    private var outputBuffers: [MTLBuffer]?
     private var model: MediaPipeMPSGraph?
     private let landmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(debugLabel: "Face")
-    private lazy var faceMeshGeometry = FaceMeshGeometry(context: self.context)
+    private var faceMeshGeometry: FaceMeshGeometry?
 
-    private let lastLandmarksLock = NSLock()
     private var lastLandmarksStorage: [simd_float3] = []
     private var lastLandmarksTimestampStorage: CFTimeInterval = 0
     private var lastRegionStorage: simd_float4 = MediaPipeFaceLandmarkNode.fullFrameRegion
@@ -382,30 +401,31 @@ public class MediaPipeFaceLandmarkNode: Node
         try super.enableExecution(renderer: renderer)
     }
 
+    override public func stopExecution(renderer: GraphRenderer) throws {
+        cancelPendingCompletions()
+        needsInference = true
+        try super.stopExecution(renderer: renderer)
+    }
+
     override public func disableExecution(renderer: GraphRenderer) throws
     {
         self.model = nil
         self.preprocessor = nil
-        self.outputBuffers = nil
         self.preparedExecution = nil
         try super.disableExecution(renderer: renderer)
     }
-    /// Backed by a lock because, under the async path, the GPU completion
-    /// callback writes this from a thread other than execute()'s.
+    /// Cached only on the graph execution owner; Metal callbacks never mutate it.
     private var lastLandmarks: [simd_float3]
     {
         get
         {
-            self.lastLandmarksLock.lock()
-            defer { self.lastLandmarksLock.unlock() }
             return self.lastLandmarksStorage
         }
         set
         {
-            self.lastLandmarksLock.lock()
             self.lastLandmarksStorage = newValue
             self.lastLandmarksTimestampStorage = CACurrentMediaTime()
-            self.lastLandmarksLock.unlock()
+
         }
     }
     /// Real wall-clock time lastLandmarks was last actually set (stamped in
@@ -419,75 +439,77 @@ public class MediaPipeFaceLandmarkNode: Node
     /// of the true time since the last genuine change).
     private var lastLandmarksTimestamp: CFTimeInterval
     {
-        self.lastLandmarksLock.lock()
-        defer { self.lastLandmarksLock.unlock() }
+
         return self.lastLandmarksTimestampStorage
     }
     /// The region this frame's lastLandmarks were actually decoded against
-    /// -- cached alongside lastLandmarks (same lock, same producer) so
+    /// -- cached alongside lastLandmarks (same execution owner) so
     /// execute() can compute the smoothing filter's object-scale
     /// normalization without re-reading a possibly-since-changed inlet.
     private var lastRegion: simd_float4
     {
         get
         {
-            self.lastLandmarksLock.lock()
-            defer { self.lastLandmarksLock.unlock() }
             return self.lastRegionStorage
         }
         set
         {
-            self.lastLandmarksLock.lock()
             self.lastRegionStorage = newValue
-            self.lastLandmarksLock.unlock()
+
         }
     }
 
     public override func execute(renderer: GraphRenderer, executionInfo: GraphExecutionInfo, renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) throws
     {
-        // Non-nil when a MediaPipe Detection node's Multi-mode Regions/
-        // Rotations are being fed in one at a time via an Iterator (see
-        // MediaPipeDetectionMode's header). An Iterator re-executes this
-        // same node instance N times sequentially within one command
-        // buffer/frame -- encoding onto the shared buffer async wouldn't
-        // produce a result until the whole frame's buffer completes, long
-        // after this iteration needs it to feed the next one, and the one
-        // shared landmarksSmoothingFilter would blend across unrelated
-        // subjects if left on. Force synchronous inference (see
-        // detectLandmarks()'s `synchronous` parameter) and bypass smoothing
-        // whenever inside an iterator.
+        if inputImage.value == nil {
+            // A missing image in one iteration must not cancel other iterations' work.
+            if executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+            clearLandmarkOutputs()
+            return
+        }
+        let refreshInference = needsInference || super.isDirty
+        needsInference = false
+
+        // One filter cannot smooth unrelated subjects; Iterator delivery remains asynchronous.
         let insideIterator = executionInfo.iterationInfo != nil
 
-        if self.inputImage.valueDidChange, let inputImage = self.inputImage.value
+        if (self.inputImage.valueDidChange || refreshInference), let inputImage = self.inputImage.value
         {
             let region = self.inputRegionOfInterest.value ?? Self.fullFrameRegion
             let rotation = self.inputRotation.value ?? 0
-            let synchronous = insideIterator || self.inferenceTiming == .synchronous
+            let synchronous = self.inferenceTiming == .synchronous
 
-            do { try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, commandBuffer: commandBuffer, synchronous: synchronous) }
-            catch { print("MediaPipeFaceLandmarkNode: detectLandmarks failed: \(error)") }
+            try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, renderer: renderer, commandBuffer: commandBuffer, synchronous: synchronous, insideIterator: insideIterator, enableSmoothing: self.inputEnableSmoothing.value ?? true)
         }
 
 
-        guard let inImage = self.inputImage.value else { return }
+        // Deferred outputs are restored by Fabric at this execution's entry.
+        // Never overwrite them from another iteration's node-wide cached result.
+    }
+
+    private func clearLandmarkOutputs() {
+        self.outputLandmarks.send(nil)
+        self.outputLandmarksScene.send(nil)
+        self.outputTrackedRegionOfInterest.send(nil)
+        self.outputTrackedRotation.send(nil)
+        self.outputGeometry?.send(nil)
+        self.outputTransform?.send(nil)
+    }
+
+    func publishLandmarks(inImage: FabricImage, insideIterator: Bool, enableSmoothing: Bool) {
 
         guard self.lastLandmarks.isEmpty == false else
         {
+            clearLandmarkOutputs()
             self.landmarksSmoothingFilter.reset()
-            // Presence gate failed -- nil, not a stale rect, so Detection's
-            // tracking bypass doesn't latch onto an old lock once the
-            // subject is actually gone.
-            self.outputTrackedRegionOfInterest.send(nil)
-            self.outputTrackedRotation.send(nil)
             return
         }
 
         let smoothedLandmarks: [simd_float3]
-        if (self.inputEnableSmoothing.value ?? true) && !insideIterator
+        if enableSmoothing && !insideIterator
         {
-            let presentationSize = inImage.presentationSize
-            let imageWidthPixels = Float(presentationSize.width)
-            let imageHeightPixels = Float(presentationSize.height)
+            let imageWidthPixels = self.lastInferenceSize.x
+            let imageHeightPixels = self.lastInferenceSize.y
             let region = self.lastRegion
             let objectScalePixels = (region.z * imageWidthPixels + region.w * imageHeightPixels) / 2
             let timestampNanoseconds = Int64((self.lastLandmarksTimestamp * 1e9).rounded())
@@ -499,7 +521,7 @@ public class MediaPipeFaceLandmarkNode: Node
             smoothedLandmarks = self.lastLandmarks
         }
 
-        let aspect = Float(inImage.presentationSize.height / inImage.presentationSize.width)
+        let aspect = self.lastInferenceSize.y / self.lastInferenceSize.x
         var points = ContiguousArray<simd_float2>()
         points.reserveCapacity(smoothedLandmarks.count)
         for landmark in smoothedLandmarks
@@ -519,8 +541,13 @@ public class MediaPipeFaceLandmarkNode: Node
             self.outputLandmarksScene.send(placement.scenePoints)
             if let outputGeometry = self.outputGeometry
             {
-                self.faceMeshGeometry.metricLandmarks = placement.metricLandmarks
-                outputGeometry.send(self.faceMeshGeometry, force: true)
+                if self.faceMeshGeometry?.metricLandmarks != placement.metricLandmarks {
+                    let geometry = FaceMeshGeometry(context: self.context)
+                    geometry.metricLandmarks = placement.metricLandmarks
+                    geometry.update()
+                    self.faceMeshGeometry = geometry
+                }
+                outputGeometry.send(self.faceMeshGeometry)
             }
             if let outputTransform = self.outputTransform
             {
@@ -529,6 +556,8 @@ public class MediaPipeFaceLandmarkNode: Node
         }
         else
         {
+            outputGeometry?.send(nil)
+            outputTransform?.send(nil)
             // No placement: each landmark's own 2.5D position.
             self.outputLandmarksScene.send(ContiguousArray(smoothedLandmarks.map { MediaPipeLandmarkSceneSpace.scenePoint(from: $0, aspect: aspect) }))
         }
@@ -548,7 +577,6 @@ public class MediaPipeFaceLandmarkNode: Node
 
     private func outputBuffers(for model: MediaPipeMPSGraph) throws -> [MTLBuffer]
     {
-        if let existing = self.outputBuffers { return existing }
 
         let buffers = try model.outputBufferLengths.map { length -> MTLBuffer in
             guard let buffer = self.context.device.makeBuffer(length: length, options: .storageModeShared) else
@@ -557,21 +585,12 @@ public class MediaPipeFaceLandmarkNode: Node
             }
             return buffer
         }
-        self.outputBuffers = buffers
         return buffers
     }
 
-    /// Async: encodes crop-and-normalize AND MPSGraph inference onto Fabric's
-    /// shared `commandBuffer`, never committed by this node (its owner, the
-    /// render loop, commits it once at the end of the frame). Synchronous:
-    /// encodes the crop onto a dedicated buffer this call commits without
-    /// waiting, then calls the model's `run()`, which waits once on its own
-    /// buffer on the same queue. `synchronous` is always true inside an
-    /// Iterator -- see execute()'s insideIterator comment. Silently drops
-    /// the cycle (never updates lastLandmarks) if all maxFramesInFlight
-    /// inference slots are already busy, matching MediaPipeMPSGraph
-    /// .encode()'s and MediaPipeCropPreprocessor's own no-backlog semantics.
-    private func detectLandmarks(image: FabricImage, region: simd_float4, rotation: Float, commandBuffer: MTLCommandBuffer, synchronous: Bool) throws
+    /// All modes encode onto Fabric's frame buffer in graph order. Per-request output storage
+    /// stays immutable; the execution owner consumes results now or in a later frame.
+    private func detectLandmarks(image: FabricImage, region: simd_float4, rotation: Float, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, insideIterator: Bool, enableSmoothing: Bool) throws
     {
         let startTime = Date()
         try self.prepareModel(execution: self.modelExecution)
@@ -584,21 +603,11 @@ public class MediaPipeFaceLandmarkNode: Node
         let center = simd_float2(region.x + region.z / 2, region.y + region.w / 2)
         let size = simd_float2(region.z, region.w)
 
-        let targetBuffer: MTLCommandBuffer
-        if synchronous
-        {
-            guard let dedicated = self.context.commandQueue.makeCommandBuffer() else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "Could not create synchronous MediaPipe face landmark command buffer")
-            }
-            targetBuffer = dedicated
-        }
-        else
-        {
-            targetBuffer = commandBuffer
+        guard let targetBuffer = commandBuffer as? MPSCommandBuffer else {
+            throw GraphReadbackError.requiresRendererCommandBuffer
         }
 
-        let inputBuffer = try preprocessor.encode(
+        let inputBuffer = try MPSFrameEncoding.crop(preprocessor: preprocessor,
             texture: image.texture,
             textureTransform: image.textureTransform,
             centerNormalizedBottomLeft: center,
@@ -607,54 +616,29 @@ public class MediaPipeFaceLandmarkNode: Node
             commandBuffer: targetBuffer
         )
 
-        // Captures no `self` -- safe to call from inside a [weak self]
-        // completion handler without accidentally keeping this node alive
-        // via the closure.
         func projectedLandmarks(_ outputs: [[Float]]) -> [simd_float3]
         {
             return Self.projectLandmarks(outputs: outputs, center: center, size: size, rotation: rotation)
         }
 
-        if synchronous
-        {
-            // The crop's dedicated buffer is committed without a wait;
-            // run() encodes onto its own buffer on the same queue, so the
-            // GPU runs inference after the crop, and run() waits once.
-            targetBuffer.commit()
-            let outputs = try model.run(inputBuffer: inputBuffer)
-            MediaPipeInferenceTimingLogger.log(nodeName: Self.name, elapsed: Date().timeIntervalSince(startTime))
-            self.lastLandmarks = projectedLandmarks(outputs)
-            self.lastRegion = region
-            return
-        }
-
-        guard let frameCommandBuffer = targetBuffer as? MPSCommandBuffer else
-        {
-            throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe face landmarks requires Fabric's per-frame MPSCommandBuffer")
-        }
-        guard try model.encode(inputBuffer: inputBuffer, outputBuffers: outputBuffers, commandBuffer: frameCommandBuffer) else
-        {
-            return
-        }
-
-        // Keeps `image` (and its texture) out of GraphRendererTextureCache's
-        // recycle pool until the GPU work reading it is verified done, not
-        // just encoded.
-        frameCommandBuffer.addCompletedHandler { [weak self, image, model, preprocessor, inputBuffer] finishedBuffer in
+        try MPSFrameEncoding.encode(model: model, inputBuffer: inputBuffer,
+                                    outputBuffers: outputBuffers, commandBuffer: targetBuffer)
+        self.needsInference = false
+        let capturedPresentationSize = simd_float2(Float(image.presentationSize.width), Float(image.presentationSize.height))
+        try MPSFrameEncoding.complete(renderer: renderer, commandBuffer: targetBuffer, synchronous: synchronous) {
+            // Own every request's buffers and source lease until the result is consumed or cancelled.
             withExtendedLifetime((image, model, preprocessor, inputBuffer)) {}
-            guard let self else { return }
-            if let error = finishedBuffer.error
-            {
-                print("MediaPipeFaceLandmarkNode: landmark detection failed: \(error)")
-                return
-            }
             let outputs = outputBuffers.map { buffer -> [Float] in
-                let count = buffer.length / MemoryLayout<Float>.stride
-                return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self), count: count))
+                Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self),
+                                          count: buffer.length / MemoryLayout<Float>.stride))
             }
             MediaPipeInferenceTimingLogger.log(nodeName: Self.name, elapsed: Date().timeIntervalSince(startTime))
-            self.lastLandmarks = projectedLandmarks(outputs)
-            self.lastRegion = region
+            let value: DecodedInferenceResult = {
+                return (projectedLandmarks(outputs), region)
+            }()
+            let recorded = RecordedInferenceResult(value: value, presentationSize: capturedPresentationSize)
+            self.applyReadbackResult(recorded)
+            self.publishLandmarks(inImage: image, insideIterator: insideIterator, enableSmoothing: enableSmoothing)
         }
     }
 
@@ -696,8 +680,8 @@ public class MediaPipeFaceLandmarkNode: Node
             outputWidth: Int(MediaPipeFaceLandmarkProjection.landmarkSize),
             outputHeight: Int(MediaPipeFaceLandmarkProjection.landmarkSize)
         )
-        self.outputBuffers = nil
-        _ = try self.outputBuffers(for: model)
+        self.cancelPendingCompletions()
+        self.needsInference = true
         self.model = model
         self.preparedExecution = execution
     }

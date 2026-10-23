@@ -1,3 +1,5 @@
+> Frame-contract update: the owner-mediated readback and resource rules below supersede historical descriptions of dedicated synchronous buffers in the crash discussion. Deferred results use Fabric's graph-scoped addCompletion API: owner-side decoding stages typed sends, and the next matching CPU execution publishes them. Metal callbacks never mutate node state.
+
 # MPS Execution Architecture
 
 What every MPS SPM package (MPS-MediaPipe, MPS-ZipDepth, and any future one) and every Fabric node that wraps one is required to do — settled, not up for silent re-litigation.
@@ -15,7 +17,7 @@ What every MPS SPM package (MPS-MediaPipe, MPS-ZipDepth, and any future one) and
 
 **RULE: A command buffer is committed exactly once, by whoever created it — never by code it merely passes through.**
 
-Fabric's shared per-frame buffer is created once, as a genuine `MPSCommandBuffer`, by `GraphRenderer.preDraw()` (overriding Satin's `Renderer.preDraw()`), and committed once by Satin's own `postDraw()` after every node has finished encoding onto it. A node that needs a dedicated buffer for synchronous work creates its own `MPSCommandBuffer` and owns that buffer's commit — nothing else does.
+Fabric's shared per-frame buffer is supplied by `GraphRenderer.makeCommandBuffer()` (including the display renderer's command-buffer factory). Nodes encode preprocessing, models and readback into this same buffer. For same-frame CPU results, `GraphRenderer.waitForGPUResults(commandBuffer:)` captures the current underlying segment, commits-and-continues the stable wrapper, waits/checks that segment, and leaves downstream encoding on the wrapper. Nodes never create a dedicated buffer to bypass upstream graph work. Only the frame owner presents and commits the final segment.
 
 **RULE: An MPS SPM package never wraps, and never commits, the command buffer it's given. Full stop.**
 
@@ -75,30 +77,32 @@ The split matters: an invalid call is a bug, surfaced immediately. Backpressure 
 
 **DO** encode async work directly onto Fabric's shared per-frame command buffer. Recover the real `MPSCommandBuffer` instance with `commandBuffer as? MPSCommandBuffer` (a cast, not a new wrapper — `GraphRenderer.preDraw()` guarantees it already is one) and pass that into `encode()`/`submit()`. Never commit it — it isn't this node's buffer.
 
-**DO**, for a synchronous result, construct a dedicated buffer this call owns exclusively — `MPSCommandBuffer(from: self.context.commandQueue)` — and pass that same instance into `encode()`/`submit()`. Once encoding is done, the node calls `.commit()` and `.waitUntilCompleted()` itself, directly on that same instance. This is safe specifically because no wrapper was ever created inside the package around it — see §2.
+**DO**, for a synchronous result, encode onto the same frame wrapper, end active encoders and call `renderer.waitForGPUResults(commandBuffer:)`. The renderer submits the current underlying segment, waits for that captured segment and continues the logical frame. Read outputs only after it succeeds. This includes upstream graph work; a dedicated inference buffer would bypass it.
 
-**NEVER** call `.commit()` on a plain `MTLCommandBuffer` the node itself wrapped locally, or on the shared buffer. If a buffer needs committing, it must be an `MPSCommandBuffer` the node constructed once and holds the only reference to.
+**NEVER** locally wrap or commit the supplied buffer. Only the renderer coordinates continuation boundaries and the final frame commit/presentation.
 
-**DO** keep lifetime capture on completion handlers for anything the texture cache might recycle: `commandBuffer.addCompletedHandler { [weak self, image] _ in withExtendedLifetime(image) {} }` — `GraphRendererTextureCache` recycles a managed image the instant its last Swift reference drops, with no regard for whether the GPU is still using it.
+**DO** give each pending invocation its own numerical output/readback storage. Retaining one shared buffer does not protect its bytes from the next invocation. Use `try commandBuffer.addCompletion { output.send(decodedResult) }` through `MPSFrameEncoding.complete`; Fabric processes the body on the owner and stages the normal typed sends. Capture invocation values, including image presentation dimensions, before queuing delivery. Reset pending delivery when timing, model or sequence changes invalidate it.
+
+**DO** retain pooled image ownership through every pending segment. Fabric's texture-recycling scopes protect images across graph executions and command-buffer segments; explicit captures remain useful for package-owned resources or uses outside that traversal. Metal resource retention alone is not a texture-pool lease.
 
 ## Sync vs. async — the real tradeoff
 
-Not a preference — a real, named cost either way. Pick deliberately.
+**Asynchronous / next frame**
+- No CPU wait. The latest completed result is consumed on a later execution, possibly more than one frame later if the GPU is behind.
+- Pending requests use independent storage. Callback threads never mutate node outputs or cached result state.
+- Caller-owned graph encoding accepts every invocation under Fabric's logical-frame admission. Only standalone package result/submission APIs retain their own bounded capacity.
 
-**Async (default)**
-- Zero CPU wait, no pipeline bubble.
-- Steady-state one frame of latency on the numeric result.
-- Inference slot only releases once the *whole frame's* shared buffer completes — under heavy per-frame GPU load, slots can starve, causing irregular, not just delayed, updates.
+**Synchronous / same frame**
+- The CPU waits for the entire encoded prefix required by that result, not merely this model's isolated GPU time.
+- Submission remains in graph order on the existing frame wrapper; downstream work continues in a new segment.
+- If package scratch is held by earlier uncommitted frame work, the owner submits/waits for that prefix and retries. No semaphore waits for an uncommitted producer.
 
-**Synchronous (dedicated buffer)**
-- Same-frame numeric result, no latency.
-- Real, bounded CPU stall (this model's own GPU time — sub-millisecond for these models).
-- Slot releases fast, tied only to this node's own small buffer — no frame-load interference.
+Saved `MPSInferenceTiming` values remain `synchronous` / `asynchronous`. Iterator preserves the selected timing; Fabric restores a separate output state per nested iteration context. Landmark filters are bypassed across unrelated iterated subjects. Request-owned crop/numerical/readback storage replaces fixed inference slots in caller-owned encoding paths, so later invocations cannot overwrite earlier CPU reads or silently disappear at a per-model limit. Trackers remain one ordered causal sequence per node: scoped output delivery does not create an independent tracker for each subject. Only standalone package calls retain their own bounded admission; Fabric owns logical-frame admission for graph work.
 
-Sync/async is only a meaningful choice for nodes with **numeric CPU-readback outputs** (landmarks, regions, rotations) — image-resident GPU data flows through the graph at full current-frame speed regardless, so it's only the CPU-readback numerics that can visibly lag a frame behind on fast-moving input. Nodes with only image outputs (MPS image/compute processing, ZipDepth, Selfie Segmentation's mask) have **no sync/async switch at all**: they always encode directly onto whatever buffer they're given, with no CPU readback to desync in the first place.
-
-Currently a compile-time flag per node (`private static let synchronousInference = false`) — not a port — until Fabric has a systemized protocol for per-node sync/async execution. Iterator usage forces `synchronous = true` unconditionally: each iteration needs its result before the next one runs, which the async path structurally cannot deliver in time.
+Image-only nodes (Zip Depth, Selfie Segmentation masks and GPU effects) continue encoding directly in graph order without CPU readback or a timing switch.
 
 ## API symmetry between packages
 
-MPS-ZipDepth and MPS-MediaPipe match on every point above: same method shapes, same `MPSCommandBuffer` parameter, same validation/throws/backpressure split. The one deliberate difference is `outputBuffer:` (singular) in ZipDepth vs. `outputBuffers: [MTLBuffer]` in MediaPipe — not an inconsistency, just each model's real tensor count (one output vs. several). Forcing ZipDepth into an array-of-one would be ceremony with no benefit.
+MPS-ZipDepth and MPS-MediaPipe match on every point above: same method shapes, same `MPSCommandBuffer` parameter, same validation and error handling. Caller-owned encoding relies on host frame admission; standalone run/submit methods retain bounded slots. The one deliberate difference is `outputBuffer:` (singular) in ZipDepth vs. `outputBuffers: [MTLBuffer]` in MediaPipe — not an inconsistency, just each model's real tensor count (one output vs. several). Forcing ZipDepth into an array-of-one would be ceremony with no benefit.
+
+Depth Calibration has no CPU result to defer: a GPU fit writes an invocation-owned coefficient buffer, then the GPU remap consumes it. Pose segmentation similarly encodes its projection before CPU decoding; completion callbacks never encode GPU work.

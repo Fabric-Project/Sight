@@ -6,10 +6,10 @@ import Fabric
 public enum MPSInferenceTiming: String, Codable, CaseIterable, Sendable
 {
     /// Inference is encoded onto Fabric's frame command buffer and results are
-    /// published when the GPU finishes, so they lag the frame. Never waits.
+    /// consumed on a later execution after the GPU finishes. Never waits.
     case asynchronous
-    /// Inference runs on the node's own command buffer and the node waits for
-    /// it, so results belong to the current frame at the cost of a GPU wait.
+    /// Inference runs in graph order on Fabric's frame command buffer. The execution
+    /// owner submits the current segment and waits, then continues the same logical frame.
     /// The default for every MPS node.
     case synchronous
 
@@ -20,6 +20,10 @@ public enum MPSInferenceTiming: String, Codable, CaseIterable, Sendable
         case .asynchronous: "Asynchronous"
         case .synchronous: "Synchronous"
         }
+    }
+
+    public var resultDeliveryMode: GPUResultDeliveryMode {
+        self == .synchronous ? .sameFrame : .nextFrame
     }
 
     static var labels: [String] { Self.allCases.map(\.label) }

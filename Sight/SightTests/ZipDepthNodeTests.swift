@@ -33,9 +33,10 @@ struct ZipDepthNodeTests
         publish(node.outputDepthImage, in: graph)
 
         let executionContext = harness.makeExecutionContext(time: 0, deltaTime: 0, frameNumber: 0)
-        try harness.renderer.startExecution(graph: graph)
+        let graphRenderer = harness.graphRenderer(for: graph)
+        try graphRenderer.startExecution()
+        defer { try? graphRenderer.stopExecution() }
         try harness.render(graph: graph, executionInfo: executionContext, drawScene: false)
-        try harness.renderer.stopExecution(graph: graph)
 
         // ZipDepthNode outputs at the fixed model resolution selected in Node
         // Settings and leaves upsampling to a downstream node. The default is 384x384.

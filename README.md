@@ -59,3 +59,13 @@ xcodebuild test -project Sight/Sight.xcodeproj -scheme Sight -destination 'platf
 ## Command buffers
 
 Fabric hands every node an `MPSCommandBuffer`, wrapped once by the renderer. Nodes encode MPSGraph work on it, and never re-wrap or commit it. See [MLArchitecture.md](MLArchitecture.md) for the rules every MPS package and node follows.
+
+## Frame-contract branch
+
+`feature/frame-contract-correctness` uses the sibling Fabric checkout on the matching branch, including Fabric's Satin submodule. These are local Swift package references, not independent plugin submodule pins. Use the matching branches of MPS-MediaPipe, MPS-EfficientTAM and MPS-ZipDepth as well; their caller-owned encoding paths no longer impose per-model invocation limits.
+
+Nodes encode preprocessing, models and readback in graph order on the supplied frame buffer. Explicit synchronous inference uses the renderer's continuation/readback boundary. Async inference registers `try commandBuffer.addCompletion { output.send(result) }` through the shared timing adapter. Fabric decodes on the execution owner and publishes at the next matching node/iteration execution; Metal callbacks never mutate ports or node state. Saved timing values remain `synchronous` / `asynchronous`.
+
+Iterator preserves that setting. Each deferred invocation owns its crop, numerical output/readback and captured configuration. Nested iterations restore independent outputs; nil inputs do not cancel other iterations. Landmark smoothing is bypassed across iterated subjects. Trackers remain stateful ordered sequences, not automatically independent tracking sessions for every iteration. Changing model/timing settings or stopping execution cancels old delivery. Logical frame admission is supplied by Fabric; standalone package run/submit APIs retain their own bounded admission.
+
+Published face geometry is versioned when metric landmarks change, and absent detections clear previous points/geometry. Pose-mask projection stays on the GPU before the completion callback and travels with its matching landmarks. Depth Calibration fits coefficients on the GPU per invocation before remapping: no shared one-frame-delayed CPU coefficient cache and no readback wait.

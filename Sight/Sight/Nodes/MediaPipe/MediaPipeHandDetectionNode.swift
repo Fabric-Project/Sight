@@ -106,6 +106,9 @@ public class MediaPipeHandDetectionNode: StrategyNode
 
     public override func rebuildPorts(forStrategy strategy: String)
     {
+        cancelPendingCompletions()
+        needsInference = true
+
         super.rebuildPorts(forStrategy: strategy)
         let mode = MediaPipeDetectionMode(rawValue: strategy) ?? .single
         let wanted = Self.dynamicPorts(for: mode)
@@ -144,12 +147,29 @@ public class MediaPipeHandDetectionNode: StrategyNode
     /// GPU-resident destinations for MediaPipeMPSGraph.encode()'s output
     /// tensors (rawBoxes, rawScores) -- .storageModeShared so the completion
     /// handler can read them back without a CPU round-trip through submit().
-    private var outputBuffers: [MTLBuffer]?
     private var model: MediaPipeMPSGraph?
     private var preparedExecution: MPSModelExecution?
 
     public private(set) var modelPrecision: MPSModelPrecision = .highQuality
     public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
+    private typealias DecodedInferenceResult = [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]
+    private struct RecordedInferenceResult {
+        let value: DecodedInferenceResult
+        let presentationSize: simd_float2
+    }
+    private var lastInferenceSize = simd_float2(repeating: 1)
+    private var needsInference = true
+    override public var isDirty: Bool {
+        get { super.isDirty || needsInference }
+        set { } // Node owns its input dirty flag.
+    }
+
+    private func applyReadbackResult(_ recorded: RecordedInferenceResult) {
+        self.lastInferenceSize = recorded.presentationSize
+        let result = recorded.value
+        self.lastRects = result
+    }
+
     public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
 
     private enum ModelPrecisionCodingKeys: String, CodingKey
@@ -224,11 +244,16 @@ public class MediaPipeHandDetectionNode: StrategyNode
         try super.enableExecution(renderer: renderer)
     }
 
+    override public func stopExecution(renderer: GraphRenderer) throws {
+        cancelPendingCompletions()
+        needsInference = true
+        try super.stopExecution(renderer: renderer)
+    }
+
     override public func disableExecution(renderer: GraphRenderer) throws
     {
         self.model = nil
         self.preprocessor = nil
-        self.outputBuffers = nil
         self.preparedExecution = nil
         try super.disableExecution(renderer: renderer)
     }
@@ -284,35 +309,46 @@ public class MediaPipeHandDetectionNode: StrategyNode
     private func apply(inferenceTiming: MPSInferenceTiming)
     {
         guard inferenceTiming != self.inferenceTiming else { return }
+        self.cancelPendingCompletions()
+        self.needsInference = true
         self.inferenceTiming = inferenceTiming
         self.markDirty()
     }
 
-    private let lastRectsLock = NSLock()
     private var lastRectsStorage: [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])] = []
-    /// Backed by a lock because, under the async path, the GPU completion
-    /// callback writes this from a thread other than execute()'s.
+    /// Cached only on the graph execution owner; Metal callbacks never mutate it.
     private var lastRects: [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]
     {
         get
         {
-            self.lastRectsLock.lock()
-            defer { self.lastRectsLock.unlock() }
             return self.lastRectsStorage
         }
         set
         {
-            self.lastRectsLock.lock()
             self.lastRectsStorage = newValue
-            self.lastRectsLock.unlock()
+
         }
     }
 
     public override func execute(renderer: GraphRenderer, executionInfo: GraphExecutionInfo, renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) throws
     {
+        if inputImage.value == nil {
+            // A missing image in one iteration must not cancel other iterations' work.
+            if executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+            self.outputDetectionCount.send(nil)
+            (findPort(named: "outputRegionOfInterest") as NodePort<simd_float4>?)?.send(nil)
+            (findPort(named: "outputRotation") as NodePort<Float>?)?.send(nil)
+            (findPort(named: "outputKeypoints") as NodePort<ContiguousArray<simd_float2>>?)?.send(nil)
+            (findPort(named: "outputRegionsOfInterest") as NodePort<ContiguousArray<simd_float4>>?)?.send(nil)
+            (findPort(named: "outputRotations") as NodePort<ContiguousArray<Float>>?)?.send(nil)
+            return
+        }
+        let refreshInference = needsInference || super.isDirty
+        needsInference = false
+
         let mode = self.strategyOption(as: MediaPipeDetectionMode.self) ?? .single
 
-        if self.inputImage.valueDidChange, let inputImage = self.inputImage.value
+        if (self.inputImage.valueDidChange || refreshInference), let inputImage = self.inputImage.value
         {
             switch mode
             {
@@ -325,26 +361,23 @@ public class MediaPipeHandDetectionNode: StrategyNode
                     self.framesSinceLastDetect += 1
                     let previousRotation = (findPort(named: "inputPreviousRotation") as NodePort<Float>?)?.value ?? 0
                     self.lastRects = [(region: previousRegion, rotation: previousRotation, score: 1.0, keypoints: [])]
+                    self.publishDetections(mode: mode)
                 }
                 else
                 {
                     self.framesSinceLastDetect = 0
-                    try? self.detect(image: inputImage, maxDetections: 1, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
+                    try self.detect(image: inputImage, maxDetections: 1, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
                 }
 
             case .multi:
                 let maxDetections = max(1, (findPort(named: "inputMaxDetections") as ParameterPort<Int>?)?.value ?? 2)
-                try? self.detect(image: inputImage, maxDetections: maxDetections, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
+                try self.detect(image: inputImage, maxDetections: maxDetections, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
             }
         }
 
-        // One snapshot, reused below -- lastRects is lock-protected per
-        // access, but the async completion handler can reassign it from a
-        // background thread between two separate `self.lastRects` reads
-        // (more likely now that N-deep pipelining lets several completions
-        // land in quick succession). Reading it three times independently
-        // risked regions/rotations/keypoints being derived from three
-        // different detection sets, silently desyncing their indices.
+    }
+
+    private func publishDetections(mode: MediaPipeDetectionMode) {
         let currentRects = self.lastRects
         let regions = ContiguousArray(currentRects.map(\.region))
         let rotations = ContiguousArray(currentRects.map(\.rotation))
@@ -370,8 +403,8 @@ public class MediaPipeHandDetectionNode: StrategyNode
     /// derive aspect from.
     private func unitKeypoints(_ keypoints: [simd_float2]) -> ContiguousArray<simd_float2>
     {
-        guard keypoints.isEmpty == false, let image = self.inputImage.value else { return [] }
-        let aspect = Float(image.presentationSize.height / image.presentationSize.width)
+        guard keypoints.isEmpty == false else { return [] }
+        let aspect = self.lastInferenceSize.y / self.lastInferenceSize.x
         return ContiguousArray(keypoints.map {
             simd_float2(remap($0.x, 0.0, 1.0, -1.0, 1.0), remap($0.y, 0.0, 1.0, -aspect, aspect))
         })
@@ -379,7 +412,6 @@ public class MediaPipeHandDetectionNode: StrategyNode
 
     private func outputBuffers(for model: MediaPipeMPSGraph) throws -> [MTLBuffer]
     {
-        if let existing = self.outputBuffers { return existing }
 
         let buffers = try model.outputBufferLengths.map { length -> MTLBuffer in
             guard let buffer = self.context.device.makeBuffer(length: length, options: .storageModeShared) else
@@ -388,20 +420,12 @@ public class MediaPipeHandDetectionNode: StrategyNode
             }
             return buffer
         }
-        self.outputBuffers = buffers
         return buffers
     }
 
-    /// Async: encodes crop-and-normalize AND MPSGraph inference onto Fabric's
-    /// shared `commandBuffer`, never committed by this node (its owner, the
-    /// render loop, commits it once at the end of the frame). Synchronous:
-    /// encodes the crop onto a dedicated buffer this call commits without
-    /// waiting, then calls the model's `run()`, which waits once on its own
-    /// buffer on the same queue. Silently drops the cycle
-    /// (never updates lastRects) if all maxFramesInFlight inference slots
-    /// are already busy, matching MediaPipeMPSGraph.encode()'s and
-    /// MediaPipeCropPreprocessor's own no-backlog semantics.
-    private func detect(image: FabricImage, maxDetections: Int, commandBuffer: MTLCommandBuffer, synchronous: Bool) throws
+    /// All modes encode onto Fabric's frame buffer in graph order. Per-request output storage
+    /// stays immutable; the execution owner consumes results now or in a later frame.
+    private func detect(image: FabricImage, maxDetections: Int, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool) throws
     {
         let startTime = Date()
         try self.prepareModel(execution: self.modelExecution)
@@ -417,21 +441,11 @@ public class MediaPipeHandDetectionNode: StrategyNode
         let imageHeight = Float(presentationSize.height)
         let side = max(imageWidth, imageHeight)
 
-        let targetBuffer: MTLCommandBuffer
-        if synchronous
-        {
-            guard let dedicated = self.context.commandQueue.makeCommandBuffer() else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "Could not create synchronous MediaPipe hand detection command buffer")
-            }
-            targetBuffer = dedicated
-        }
-        else
-        {
-            targetBuffer = commandBuffer
+        guard let targetBuffer = commandBuffer as? MPSCommandBuffer else {
+            throw GraphReadbackError.requiresRendererCommandBuffer
         }
 
-        let inputBuffer = try preprocessor.encode(
+        let inputBuffer = try MPSFrameEncoding.crop(preprocessor: preprocessor,
             texture: image.texture,
             textureTransform: image.textureTransform,
             centerNormalizedBottomLeft: simd_float2(0.5, 0.5),
@@ -440,59 +454,31 @@ public class MediaPipeHandDetectionNode: StrategyNode
             commandBuffer: targetBuffer
         )
 
-        // Captures no `self` -- safe to call from inside a [weak self]
-        // completion handler without accidentally keeping this node alive
-        // via the closure.
         func decodedRects(_ outputs: [[Float]]) -> [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]?
         {
             guard outputs.count >= 2 else { return nil }
             return Self.decodeRects(rawBoxes: outputs[0], rawScores: outputs[1], maxDetections: maxDetections, imageWidth: imageWidth, imageHeight: imageHeight)
         }
 
-        if synchronous
-        {
-            // The crop's dedicated buffer is committed without a wait;
-            // run() encodes onto its own buffer on the same queue, so the
-            // GPU runs inference after the crop, and run() waits once.
-            targetBuffer.commit()
-            let outputs = try model.run(inputBuffer: inputBuffer)
-            if let rects = decodedRects(outputs)
-            {
-                MediaPipeInferenceTimingLogger.log(nodeName: Self.name, elapsed: Date().timeIntervalSince(startTime))
-                self.lastRects = rects
-            }
-            return
-        }
-
-        guard let frameCommandBuffer = targetBuffer as? MPSCommandBuffer else
-        {
-            throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe hand detection requires Fabric's per-frame MPSCommandBuffer")
-        }
-        guard try model.encode(inputBuffer: inputBuffer, outputBuffers: outputBuffers, commandBuffer: frameCommandBuffer) else
-        {
-            return
-        }
-
-        // Keeps `image` (and its texture) out of GraphRendererTextureCache's
-        // recycle pool until the GPU work reading it is verified done, not
-        // just encoded.
-        frameCommandBuffer.addCompletedHandler { [weak self, image, model, preprocessor, inputBuffer] finishedBuffer in
+        try MPSFrameEncoding.encode(model: model, inputBuffer: inputBuffer,
+                                    outputBuffers: outputBuffers, commandBuffer: targetBuffer)
+        self.needsInference = false
+        let capturedPresentationSize = simd_float2(Float(image.presentationSize.width), Float(image.presentationSize.height))
+        let mode = self.strategyOption(as: MediaPipeDetectionMode.self) ?? .single
+        try MPSFrameEncoding.complete(renderer: renderer, commandBuffer: targetBuffer, synchronous: synchronous) {
+            // Own every request's buffers and source lease until the result is consumed or cancelled.
             withExtendedLifetime((image, model, preprocessor, inputBuffer)) {}
-            guard let self else { return }
-            if let error = finishedBuffer.error
-            {
-                print("MediaPipeHandDetectionNode: detection failed: \(error)")
-                return
-            }
             let outputs = outputBuffers.map { buffer -> [Float] in
-                let count = buffer.length / MemoryLayout<Float>.stride
-                return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self), count: count))
+                Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self),
+                                          count: buffer.length / MemoryLayout<Float>.stride))
             }
-            if let rects = decodedRects(outputs)
-            {
-                MediaPipeInferenceTimingLogger.log(nodeName: Self.name, elapsed: Date().timeIntervalSince(startTime))
-                self.lastRects = rects
-            }
+            MediaPipeInferenceTimingLogger.log(nodeName: Self.name, elapsed: Date().timeIntervalSince(startTime))
+            let value: DecodedInferenceResult = {
+                return decodedRects(outputs) ?? []
+            }()
+            let recorded = RecordedInferenceResult(value: value, presentationSize: capturedPresentationSize)
+            self.applyReadbackResult(recorded)
+            self.publishDetections(mode: mode)
         }
     }
 
@@ -531,8 +517,8 @@ public class MediaPipeHandDetectionNode: StrategyNode
             outputWidth: MediaPipeHandDetector.detectSize,
             outputHeight: MediaPipeHandDetector.detectSize
         )
-        self.outputBuffers = nil
-        _ = try self.outputBuffers(for: model)
+        self.cancelPendingCompletions()
+        self.needsInference = true
         self.model = model
         self.preparedExecution = execution
     }

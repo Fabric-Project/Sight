@@ -10,16 +10,8 @@ import MPSMediaPipe
 import MPSTAPNextPlusPlus
 import MPSZipDepth
 
-/// Frames of inference one shared model allows in flight at once, summed over
-/// every node using it.
-///
-/// A model's in-flight slots are held from encode until the command buffer they
-/// were encoded onto completes, which for a node on Fabric's shared frame
-/// buffer is the end of the frame, however many frames the renderer keeps in
-/// flight. A model created with the package default of 3 therefore starves as
-/// soon as two nodes share it and two frames overlap (4 slots needed), and its
-/// fourth node in a frame would drop every frame. Slots cost nothing until
-/// used, so a shared model gets enough for many nodes.
+/// Capacity for standalone package CPU-result APIs. Caller-owned graph encoding
+/// does not consume these slots; Fabric bounds logical frames and owns request storage.
 enum SharedModelCapacity
 {
     static let framesInFlight = 16
@@ -37,7 +29,7 @@ enum SharedModelCapacity
 /// - The key includes the device, since a compiled model is bound to one.
 /// - Sharing a model shares no per-call state. Callers own their input and
 ///   output buffers, and the model's per-slot scratch is per in-flight call.
-///   In-flight capacity is the one shared resource; see `SharedModelCapacity`.
+///   Caller-owned graph encoding relies on host frame admission, not shared model slots.
 ///
 /// `.strong` keeps a model for the life of the process. `.weak` lets a model go
 /// once no enabled node or in-flight command buffer holds it. Callers must keep

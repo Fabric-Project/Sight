@@ -9,30 +9,38 @@ using namespace metal;
 // Mirrors DepthCalibrationNode's RemapUniforms exactly.
 struct DepthCalibrationRemapUniforms
 {
-    float scale;
-    float offset;
     float near;
     float far;
 };
 
-/// Gathers one relative-depth texel per calibration point into a small
-/// shared buffer, for a CPU-side scale/offset least-squares fit against the
-/// caller's known metric depths at those same points. `pixelPoints` are
-/// already in texel space (converted from unit coordinates on the CPU before
-/// encoding), one float2 per thread.
-kernel void depthCalibrationSampleRelativeDepth(
+/// A small anchor set is fit once per invocation, then consumed by the remap pass.
+/// No GPU-to-CPU transfer or shared coefficient cache is needed.
+kernel void depthCalibrationFitRelativeDepth(
     texture2d<float, access::read> relativeDepth [[texture(0)]],
-    constant float2 *pixelPoints [[buffer(0)]],
-    device float *sampledValues [[buffer(1)]],
-    uint id [[thread_position_in_grid]]
-)
+    constant float4 *anchors [[buffer(0)]],
+    device float2 &coefficients [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint id [[thread_position_in_grid]])
 {
-    float2 point = pixelPoints[id];
-    uint2 texel = uint2(
-        clamp(point.x, 0.0, float(relativeDepth.get_width() - 1)),
-        clamp(point.y, 0.0, float(relativeDepth.get_height() - 1))
-    );
-    sampledValues[id] = relativeDepth.read(texel).r;
+    if (count == 0) { coefficients = float2(1, 0); return; }
+    float sumRelative = 0, sumKnown = 0;
+    for (uint index = 0; index < count; ++index) {
+        uint2 texel = uint2(clamp(anchors[index].xy, float2(0),
+            float2(relativeDepth.get_width() - 1, relativeDepth.get_height() - 1)));
+        sumRelative += relativeDepth.read(texel).r;
+        sumKnown += anchors[index].z;
+    }
+    float meanRelative = sumRelative / count, meanKnown = sumKnown / count;
+    float covariance = 0, variance = 0;
+    for (uint index = 0; index < count; ++index) {
+        uint2 texel = uint2(clamp(anchors[index].xy, float2(0),
+            float2(relativeDepth.get_width() - 1, relativeDepth.get_height() - 1)));
+        float delta = relativeDepth.read(texel).r - meanRelative;
+        covariance += delta * (anchors[index].z - meanKnown);
+        variance += delta * delta;
+    }
+    float scale = count > 1 && variance > 1e-6 ? covariance / variance : 1;
+    coefficients = float2(scale, meanKnown - scale * meanRelative);
 }
 
 /// Remaps ZipDepth's affine-invariant relative depth into Satin's reverse-Z
@@ -45,11 +53,12 @@ kernel void depthCalibrationRemapToSceneDepth(
     texture2d<float, access::read> relativeDepth [[texture(0)]],
     texture2d<float, access::write> sceneDepth [[texture(1)]],
     constant DepthCalibrationRemapUniforms &uniforms [[buffer(0)]],
+    constant float2 &coefficients [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 )
 {
     float relative = relativeDepth.read(gid).r;
-    float metricDepth = uniforms.scale * relative + uniforms.offset;
+    float metricDepth = coefficients.x * relative + coefficients.y;
     // Guard the divide below: a metricDepth at or behind near is invalid input,
     // not a value the affine fit should ever legitimately produce.
     metricDepth = max(metricDepth, uniforms.near);

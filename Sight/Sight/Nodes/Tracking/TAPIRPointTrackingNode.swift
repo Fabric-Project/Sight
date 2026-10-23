@@ -109,46 +109,15 @@ public final class TAPIRPointTrackingNode: Node
         let visibilityConfidence: ContiguousArray<Float>
     }
 
-    private final class ReadbackSlot
-    {
-        let buffer: MTLBuffer
-        private let lock = NSLock()
-        private var inUse = false
-
-        init(buffer: MTLBuffer) { self.buffer = buffer }
-
-        func acquire() -> Bool
-        {
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard !self.inUse else { return false }
-            self.inUse = true
-            return true
-        }
-
-        func release()
-        {
-            self.lock.lock()
-            self.inUse = false
-            self.lock.unlock()
-        }
-    }
-
     private var preparedConfiguration: PreparedConfiguration?
     private var preprocessor: MediaPipeCropPreprocessor?
     private var model: TAPIROnlineModel?
     private var sequenceInputs: TAPIRSequenceInputs?
     private var currentState: TAPIRCausalState?
-    private var modelOutputs: [TAPIROnlineOutput] = []
-    private var nextModelOutputIndex = 0
-    private var readbackSlots: [ReadbackSlot] = []
     private var activeQueryPoints: ContiguousArray<simd_float2> = []
     private var activePresentationAspect: Float?
-    private var sequenceGeneration = 0
     private var lastResetValue = false
 
-    private let completedResultLock = NSLock()
-    private var completedResult: CompletedResult?
 
     public private(set) var modelSettings: TAPIRPointTrackingSettings
     public private(set) var modelPrecision: MPSModelPrecision
@@ -298,13 +267,12 @@ public final class TAPIRPointTrackingNode: Node
         commandBuffer: MTLCommandBuffer
     ) throws
     {
-        self.publishLatestCompletedResult()
-
+        if self.inputImage.value == nil { self.resetSequence(cancelDelivery: executionInfo.iterationInfo == nil) }
         let resetValue = self.inputReset.value ?? false
         let resetTriggered = resetValue && !self.lastResetValue
         self.lastResetValue = resetValue
 
-        guard self.inputImage.valueDidChange || self.inputQueryPoints.valueDidChange || resetTriggered || self.isDirty else { return }
+        guard self.inputImage.valueDidChange || self.inputQueryPoints.valueDidChange || resetTriggered || super.isDirty else { return }
         guard let image = self.inputImage.value else
         {
             self.clearPublishedResults()
@@ -314,7 +282,7 @@ public final class TAPIRPointTrackingNode: Node
         let queryPoints = self.inputQueryPoints.value ?? []
         guard !queryPoints.isEmpty else
         {
-            self.resetSequence()
+            self.resetSequence(cancelDelivery: executionInfo.iterationInfo == nil)
             self.clearPublishedResults()
             return
         }
@@ -325,27 +293,9 @@ public final class TAPIRPointTrackingNode: Node
         {
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "TAPIR model is unavailable")
         }
-        // Synchronous, as in the MediaPipe nodes: this frame's crop, inference
-        // and readback go on the node's own command buffer, which is committed
-        // and waited on below, so results belong to this frame. Inside an
-        // Iterator every iteration needs its own result, so it is always used.
-        let synchronous = self.inferenceTiming == .synchronous || executionInfo.iterationInfo != nil
-        let targetBuffer: MPSCommandBuffer
-        if synchronous
-        {
-            guard let dedicated = self.context.commandQueue.makeCommandBuffer() else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "Could not create synchronous TAPIR command buffer")
-            }
-            targetBuffer = MPSCommandBuffer(commandBuffer: dedicated)
-        }
-        else
-        {
-            guard let frameCommandBuffer = commandBuffer as? MPSCommandBuffer else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "TAPIR requires Fabric's shared MPSCommandBuffer")
-            }
-            targetBuffer = frameCommandBuffer
+        let synchronous = self.inferenceTiming == .synchronous
+        guard let targetBuffer = commandBuffer as? MPSCommandBuffer else {
+            throw GraphReadbackError.requiresRendererCommandBuffer
         }
 
         let boundedPoints = ContiguousArray(queryPoints.prefix(configuration.pointCapacity))
@@ -359,15 +309,14 @@ public final class TAPIRPointTrackingNode: Node
             try self.beginSequence(points: boundedPoints, image: image, model: model, pointCapacity: configuration.pointCapacity)
         }
 
-        guard let sequenceInputs, let currentState, !self.modelOutputs.isEmpty else { return }
-        let output = self.modelOutputs[self.nextModelOutputIndex]
-        self.nextModelOutputIndex = (self.nextModelOutputIndex + 1) % self.modelOutputs.count
+        guard let sequenceInputs, let currentState else { return }
+        let output = try model.makeOutput()
         let resetBuffer = mustResetSequence ? sequenceInputs.resetValueBuffer : sequenceInputs.continueValueBuffer
 
         commandBuffer.pushDebugGroup("MPS TAPIR Point Tracking")
         defer { commandBuffer.popDebugGroup() }
 
-        let inputBuffer = try preprocessor.encode(
+        let inputBuffer = try MPSFrameEncoding.crop(preprocessor: preprocessor,
             texture: image.texture,
             textureTransform: image.textureTransform,
             centerNormalizedBottomLeft: simd_float2(repeating: 0.5),
@@ -386,74 +335,31 @@ public final class TAPIRPointTrackingNode: Node
         )
         self.currentState = output.state
 
-        guard let readbackSlot = self.readbackSlots.first(where: { $0.acquire() }) else
-        {
-            // Tracking continues on the GPU even when CPU result consumption
-            // falls behind. This deliberately drops a readback, not a frame of
-            // recurrent inference and never stalls Fabric's render thread.
-            // The synchronous buffer still commits, so the state advances.
-            if synchronous { targetBuffer.commit() }
-            return
-        }
-
-        guard let blitEncoder = targetBuffer.makeBlitCommandEncoder() else
-        {
-            readbackSlot.release()
-            if synchronous { targetBuffer.commit() }
-            throw FabricError(.execution(.gpu), severity: .recoverable, message: "Could not create TAPIR result readback encoder")
+        let readbackLength = configuration.pointCapacity * 4 * MemoryLayout<Float>.stride
+        guard let readbackBuffer = context.device.makeBuffer(length: readbackLength, options: .storageModeShared),
+              let blitEncoder = targetBuffer.makeBlitCommandEncoder() else {
+            throw FabricError(.execution(.outOfMemory), severity: .recoverable, message: "Could not allocate TAPIR result readback")
         }
         let floatStride = MemoryLayout<Float>.stride
         let pointCapacity = configuration.pointCapacity
         blitEncoder.label = "TAPIR result readback"
-        blitEncoder.copy(from: output.tracksBuffer, sourceOffset: 0, to: readbackSlot.buffer, destinationOffset: 0, size: pointCapacity * 2 * floatStride)
-        blitEncoder.copy(from: output.occlusionLogitsBuffer, sourceOffset: 0, to: readbackSlot.buffer, destinationOffset: pointCapacity * 2 * floatStride, size: pointCapacity * floatStride)
-        blitEncoder.copy(from: output.expectedDistanceLogitsBuffer, sourceOffset: 0, to: readbackSlot.buffer, destinationOffset: pointCapacity * 3 * floatStride, size: pointCapacity * floatStride)
+        blitEncoder.copy(from: output.tracksBuffer, sourceOffset: 0, to: readbackBuffer, destinationOffset: 0, size: pointCapacity * 2 * floatStride)
+        blitEncoder.copy(from: output.occlusionLogitsBuffer, sourceOffset: 0, to: readbackBuffer, destinationOffset: pointCapacity * 2 * floatStride, size: pointCapacity * floatStride)
+        blitEncoder.copy(from: output.expectedDistanceLogitsBuffer, sourceOffset: 0, to: readbackBuffer, destinationOffset: pointCapacity * 3 * floatStride, size: pointCapacity * floatStride)
         blitEncoder.endEncoding()
 
         let activePointCount = boundedPoints.count
         let aspect = presentationAspect
 
-        if synchronous
-        {
-            targetBuffer.commit()
-            targetBuffer.waitUntilCompleted()
-            defer { readbackSlot.release() }
-            if let error = targetBuffer.error
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "TAPIR synchronous inference failed: \(error)")
-            }
-            let result = Self.decodeResult(
-                buffer: readbackSlot.buffer,
-                activePointCount: activePointCount,
-                pointCapacity: pointCapacity,
-                aspect: aspect
-            )
+        try MPSFrameEncoding.complete(renderer: renderer, commandBuffer: targetBuffer, synchronous: synchronous) {
+            withExtendedLifetime((image, model, sequenceInputs, output)) {}
+            let result = Self.decodeResult(buffer: readbackBuffer, activePointCount: activePointCount,
+                                          pointCapacity: pointCapacity, aspect: aspect)
             self.outputTrackedPoints.send(result.points)
             self.outputVisible.send(result.visible)
             self.outputVisibilityConfidence.send(result.visibilityConfidence)
-            return
         }
 
-        self.completedResultLock.lock()
-        let generation = self.sequenceGeneration
-        self.completedResultLock.unlock()
-        targetBuffer.addCompletedHandler { [weak self, image, model, sequenceInputs, output, readbackSlot] finishedBuffer in
-            defer { readbackSlot.release() }
-            withExtendedLifetime((image, model, sequenceInputs, output)) {}
-            guard finishedBuffer.error == nil, let self else { return }
-            let result = Self.decodeResult(
-                buffer: readbackSlot.buffer,
-                activePointCount: activePointCount,
-                pointCapacity: pointCapacity,
-                aspect: aspect
-            )
-            self.completedResultLock.lock()
-            if generation == self.sequenceGeneration
-            {
-                self.completedResult = result
-            }
-            self.completedResultLock.unlock()
-        }
     }
 
     private func requestedConfiguration(for settings: TAPIRPointTrackingSettings, precision: MPSModelPrecision, computeUnits: MPSModelComputeUnits) -> PreparedConfiguration
@@ -491,6 +397,7 @@ public final class TAPIRPointTrackingNode: Node
     private func apply(inferenceTiming: MPSInferenceTiming)
     {
         guard inferenceTiming != self.inferenceTiming else { return }
+        cancelPendingCompletions()
         self.inferenceTiming = inferenceTiming
         self.markDirty()
     }
@@ -515,51 +422,30 @@ public final class TAPIRPointTrackingNode: Node
             outputPixelRange: (-1, 1),
             maxFramesInFlight: SharedModelCapacity.framesInFlight
         )
-        let readbackLength = requested.pointCapacity * 4 * MemoryLayout<Float>.stride
-        let readbackSlots = try (0..<SharedModelCapacity.framesInFlight).map { index -> ReadbackSlot in
-            guard let buffer = self.context.device.makeBuffer(length: readbackLength, options: .storageModeShared) else
-            {
-                throw FabricError(.execution(.outOfMemory), severity: .recoverable, message: "Could not allocate TAPIR readback buffer")
-            }
-            buffer.label = "TAPIR readback [slot \(index)]"
-            return ReadbackSlot(buffer: buffer)
-        }
-
         self.invalidatePreparedModel()
         self.model = model
         self.preprocessor = preprocessor
-        self.readbackSlots = readbackSlots
         self.preparedConfiguration = requested
     }
 
     private func beginSequence(points: ContiguousArray<simd_float2>, image: FabricImage, model: TAPIROnlineModel, pointCapacity: Int) throws
     {
+
         let aspect = Float(image.presentationSize.height / image.presentationSize.width)
         let rasterPoints = Self.paddedRasterPoints(from: points, aspect: aspect, capacity: pointCapacity)
         self.sequenceInputs = try model.makeSequenceInputs(queryPoints: rasterPoints.map { TAPIRPoint(x: $0.x, y: $0.y) })
         self.currentState = try model.makeCausalState()
-        self.modelOutputs = [try model.makeOutput(), try model.makeOutput()]
-        self.nextModelOutputIndex = 0
         self.activeQueryPoints = points
-        self.completedResultLock.lock()
         self.activePresentationAspect = aspect
-        self.sequenceGeneration += 1
-        self.completedResult = nil
-        self.completedResultLock.unlock()
     }
 
-    private func resetSequence()
+    private func resetSequence(cancelDelivery: Bool = true)
     {
+        if cancelDelivery { cancelPendingCompletions() }
         self.sequenceInputs = nil
         self.currentState = nil
-        self.modelOutputs = []
-        self.nextModelOutputIndex = 0
         self.activeQueryPoints = []
-        self.completedResultLock.lock()
         self.activePresentationAspect = nil
-        self.sequenceGeneration += 1
-        self.completedResult = nil
-        self.completedResultLock.unlock()
     }
 
     private func invalidatePreparedModel()
@@ -568,20 +454,8 @@ public final class TAPIRPointTrackingNode: Node
         self.preparedConfiguration = nil
         self.preprocessor = nil
         self.model = nil
-        self.readbackSlots = []
     }
 
-    private func publishLatestCompletedResult()
-    {
-        self.completedResultLock.lock()
-        let result = self.completedResult
-        self.completedResult = nil
-        self.completedResultLock.unlock()
-        guard let result else { return }
-        self.outputTrackedPoints.send(result.points)
-        self.outputVisible.send(result.visible)
-        self.outputVisibilityConfidence.send(result.visibilityConfidence)
-    }
 
     private func clearPublishedResults()
     {

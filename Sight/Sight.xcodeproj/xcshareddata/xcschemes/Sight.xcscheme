@@ -26,8 +26,14 @@
       buildConfiguration = "Debug"
       selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
-      shouldUseLaunchSchemeArgsEnv = "YES"
+      shouldUseLaunchSchemeArgsEnv = "NO"
       shouldAutocreateTestPlan = "YES">
+      <MacroExpansion>
+         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="51C47000000000000000000A" BuildableName="SightTests.xctest" BlueprintName="SightTests" ReferencedContainer="container:Sight.xcodeproj"/>
+      </MacroExpansion>
+      <EnvironmentVariables>
+         <EnvironmentVariable key="PACKAGE_RESOURCE_BUNDLE_PATH" value="$(BUILT_PRODUCTS_DIR)" isEnabled="YES"/>
+      </EnvironmentVariables>
       <Testables>
          <TestableReference
             skipped = "NO">

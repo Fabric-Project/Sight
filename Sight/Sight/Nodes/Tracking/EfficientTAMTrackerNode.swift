@@ -166,9 +166,6 @@ public final class EfficientTAMTrackerNode: Node
     private var lastSubmittedFrameTime: Float?
 
     /// Written by the GPU completion handler, read by `execute()`.
-    private let latestResultLock = NSLock()
-    private var latestResult: TrackedFrameResult?
-    private var hasUnpublishedResult = false
 
     private var preparedExecution: MPSModelExecution?
 
@@ -285,27 +282,28 @@ public final class EfficientTAMTrackerNode: Node
         commandBuffer: MTLCommandBuffer
     ) throws
     {
+        if self.inputImage.value == nil, executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+
         if self.inputReset.valueDidChange, self.inputReset.value == true
         {
-            self.endSession(clearingOutputs: true)
+            self.endSession(clearingOutputs: true, cancelDelivery: executionInfo.iterationInfo == nil)
         }
 
         let promptFired = self.inputPrompt.valueDidChange && self.inputPrompt.value == true
         if promptFired
         {
             // A new prompt always starts a new sequence from the current frame.
-            self.endSession(clearingOutputs: false)
+            self.endSession(clearingOutputs: false, cancelDelivery: executionInfo.iterationInfo == nil)
             self.pendingPromptPoint = self.inputPromptPoint.value ?? .zero
         }
 
         if let inputImage = self.inputImage.value
         {
             let frameTime = self.inputFrameTime.value ?? Float(executionInfo.timing.time)
-            let synchronous = self.inferenceTiming == .synchronous || executionInfo.iterationInfo != nil
+            let synchronous = self.inferenceTiming == .synchronous
 
             if let promptPoint = self.pendingPromptPoint
             {
-                // Retried on later frames until the tracker has a free slot.
                 if try self.encodeFrame(
                     image: inputImage,
                     frameTime: frameTime,
@@ -325,7 +323,7 @@ public final class EfficientTAMTrackerNode: Node
             {
                 if self.isTimeDiscontinuity(frameTime: frameTime)
                 {
-                    self.endSession(clearingOutputs: true)
+                    self.endSession(clearingOutputs: true, cancelDelivery: executionInfo.iterationInfo == nil)
                 }
                 else if try self.encodeFrame(
                     image: inputImage,
@@ -341,22 +339,18 @@ public final class EfficientTAMTrackerNode: Node
             }
         }
 
-        self.publishLatestResult()
     }
 
     // MARK: - Session
 
-    private func endSession(clearingOutputs: Bool)
+    private func endSession(clearingOutputs: Bool, cancelDelivery: Bool = true)
     {
+        if cancelDelivery { cancelPendingCompletions() }
         self.tracker?.reset()
         self.sequenceIdentifier += 1
         self.isSessionActive = false
         self.pendingPromptPoint = nil
         self.lastSubmittedFrameTime = nil
-        self.latestResultLock.lock()
-        self.latestResult = nil
-        self.hasUnpublishedResult = false
-        self.latestResultLock.unlock()
 
         guard clearingOutputs else { return }
         self.outputMask.send(nil)
@@ -381,19 +375,9 @@ public final class EfficientTAMTrackerNode: Node
 
     // MARK: - Encoding
 
-    /// Encodes the frame pack, the whole tracker chain and mask projection,
-    /// one after the other, onto either Fabric's shared `commandBuffer` (async)
-    /// or a dedicated one this call owns exclusively (synchronous) -- the same
-    /// encode calls either way. Never committed by this node when sharing
-    /// Fabric's buffer (the render loop commits it once at the end of the
-    /// frame); committed and waited on immediately when synchronous.
-    ///
-    /// Synchronous caveat, shared with the MediaPipe nodes: the dedicated buffer
-    /// runs before Fabric's shared one, so an input image whose texels are
-    /// produced by GPU work encoded earlier this same frame is read stale.
-    ///
-    /// Returns false, having changed nothing visible, when the tracker has no
-    /// free slot: the frame is dropped and the next one tried.
+    /// Encodes preprocessing, tracking, mask projection and numerical readback
+    /// in graph order on Fabric's frame buffer. Only explicit synchronous mode
+    /// asks the graph owner to wait; async delivery uses the captured scope.
     private func encodeFrame(
         image: FabricImage,
         frameTime: Float,
@@ -409,26 +393,8 @@ public final class EfficientTAMTrackerNode: Node
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "EfficientTAM tracker is unavailable")
         }
 
-        let synchronousCommandBuffer: MPSCommandBuffer?
-        let targetBuffer: MPSCommandBuffer
-        if synchronous
-        {
-            guard let dedicated = self.context.commandQueue.makeCommandBuffer() else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "Could not create the synchronous EfficientTAM command buffer")
-            }
-            let wrapped = MPSCommandBuffer(commandBuffer: dedicated)
-            synchronousCommandBuffer = wrapped
-            targetBuffer = wrapped
-        }
-        else
-        {
-            guard let frameCommandBuffer = commandBuffer as? MPSCommandBuffer else
-            {
-                throw FabricError(.execution(.gpu), severity: .recoverable, message: "EfficientTAM requires Fabric's per-frame MPSCommandBuffer")
-            }
-            synchronousCommandBuffer = nil
-            targetBuffer = frameCommandBuffer
+        guard let targetBuffer = commandBuffer as? MPSCommandBuffer else {
+            throw GraphReadbackError.requiresRendererCommandBuffer
         }
 
         guard let modelInput = self.context.device.makeBuffer(
@@ -507,36 +473,18 @@ public final class EfficientTAMTrackerNode: Node
             )
         }
 
-        if let synchronousCommandBuffer
-        {
-            // This node owns the wrapper, so it commits it, once.
-            synchronousCommandBuffer.commit()
-            synchronousCommandBuffer.waitUntilCompleted()
-            if let error = synchronousCommandBuffer.error
-            {
-                print("EfficientTAMTrackerNode: tracking failed: \(error)")
-                return true
-            }
-            self.store(decodeResult())
-        }
-        else
-        {
-            // Keeps everything the GPU is still reading or writing out of the
-            // texture cache's recycle pool until the work is verified done, not
-            // just encoded.
-            targetBuffer.addCompletedHandler { [weak self, image, maskImage, trackingOutput, modelInput] finishedBuffer in
-                withExtendedLifetime((image, maskImage, trackingOutput, modelInput)) {}
-                guard let self else { return }
-                if let error = finishedBuffer.error
-                {
-                    print("EfficientTAMTrackerNode: tracking failed: \(error)")
-                    return
-                }
-                self.store(decodeResult())
-            }
+        try MPSFrameEncoding.complete(renderer: renderer, commandBuffer: targetBuffer, synchronous: synchronous) {
+            withExtendedLifetime((image, maskImage, trackingOutput, modelInput)) {}
+            let result = decodeResult()
+            self.outputMask.send(maskImage)
+            self.outputPresent.send(result.isPresent)
+            self.outputConfidence.send(result.confidence)
+            self.outputRegion.send(result.isPresent ? result.region : nil)
+            self.outputCentroid.send(result.isPresent ? result.centroid : nil)
+            self.outputFrameTime.send(result.frameTime)
+            self.outputTracking.send(true)
         }
 
-        self.outputMask.send(maskImage)
         return true
     }
 
@@ -614,37 +562,13 @@ public final class EfficientTAMTrackerNode: Node
     private func apply(inferenceTiming: MPSInferenceTiming)
     {
         guard inferenceTiming != self.inferenceTiming else { return }
+        cancelPendingCompletions()
         self.inferenceTiming = inferenceTiming
         self.markDirty()
     }
 
     // MARK: - Results
 
-    private func store(_ result: TrackedFrameResult)
-    {
-        self.latestResultLock.lock()
-        self.latestResult = result
-        self.hasUnpublishedResult = true
-        self.latestResultLock.unlock()
-    }
-
-    private func publishLatestResult()
-    {
-        self.latestResultLock.lock()
-        let result = self.hasUnpublishedResult ? self.latestResult : nil
-        self.hasUnpublishedResult = false
-        self.latestResultLock.unlock()
-
-        // Results from an earlier session can still arrive after a reset.
-        guard let result, result.sequenceIdentifier == self.sequenceIdentifier else { return }
-
-        self.outputPresent.send(result.isPresent)
-        self.outputConfidence.send(result.confidence)
-        self.outputRegion.send(result.isPresent ? result.region : nil)
-        self.outputCentroid.send(result.isPresent ? result.centroid : nil)
-        self.outputFrameTime.send(result.frameTime)
-        self.outputTracking.send(self.isSessionActive)
-    }
 
     /// Fabric's unit space (x in -1...1, y in -aspect...aspect, up) to model
     /// pixels (0...512, origin top-left, y down).

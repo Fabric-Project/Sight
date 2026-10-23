@@ -73,21 +73,11 @@ public final class DepthCalibrationNode: Node
     private var samplePipeline: MTLComputePipelineState?
     private var remapPipeline: MTLComputePipelineState?
 
-    // Mirrors DepthCalibrationRemapUniforms in DepthCalibration.metal exactly.
-    private struct RemapUniforms
-    {
-        var scale: Float
-        var offset: Float
+    // Mirrors DepthCalibrationRemapUniforms in DepthCalibration.metal.
+    private struct RemapUniforms {
         var near: Float
         var far: Float
     }
-
-    // Written from a command buffer completion handler (an arbitrary Metal
-    // callback thread), read from execute() (the graph render thread) --
-    // genuinely concurrent, not just theoretically.
-    private let calibrationLock = NSLock()
-    private var calibrationScale: Float = 1.0
-    private var calibrationOffset: Float = 0.0
 
     public required init(context: Context)
     {
@@ -132,7 +122,7 @@ public final class DepthCalibrationNode: Node
             return try? device.makeComputePipelineState(function: function)
         }
 
-        self.samplePipeline = pipeline("depthCalibrationSampleRelativeDepth")
+        self.samplePipeline = pipeline("depthCalibrationFitRelativeDepth")
         self.remapPipeline = pipeline("depthCalibrationRemapToSceneDepth")
     }
 
@@ -143,15 +133,6 @@ public final class DepthCalibrationNode: Node
         commandBuffer: MTLCommandBuffer
     ) throws
     {
-        guard
-            self.inputRelativeDepth.valueDidChange
-                || self.inputImagePoints.valueDidChange
-                || self.inputKnownDepths.valueDidChange
-                || self.inputNear.valueDidChange
-                || self.inputFar.valueDidChange
-                || self.isDirty
-        else { return }
-
         guard let relativeDepthImage = self.inputRelativeDepth.value else
         {
             self.outputSceneDepth.send(nil)
@@ -177,14 +158,10 @@ public final class DepthCalibrationNode: Node
         commandBuffer.pushDebugGroup("Depth Calibration \(width)×\(height)")
         defer { commandBuffer.popDebugGroup() }
 
-        self.calibrationLock.lock()
-        var uniforms = RemapUniforms(
-            scale: self.calibrationScale,
-            offset: self.calibrationOffset,
-            near: near,
-            far: far
-        )
-        self.calibrationLock.unlock()
+        let coefficients = try encodeCalibration(samplePipeline: samplePipeline,
+            relativeDepthTexture: relativeDepthImage.texture, presentationWidth: width,
+            presentationHeight: height, commandBuffer: commandBuffer)
+        var uniforms = RemapUniforms(near: near, far: far)
 
         guard let remapEncoder = commandBuffer.makeComputeCommandEncoder() else
         {
@@ -199,140 +176,55 @@ public final class DepthCalibrationNode: Node
         remapEncoder.setTexture(relativeDepthImage.texture, index: 0)
         remapEncoder.setTexture(outputImage.texture, index: 1)
         remapEncoder.setBytes(&uniforms, length: MemoryLayout<RemapUniforms>.stride, index: 0)
+        remapEncoder.setBuffer(coefficients, offset: 0, index: 1)
         remapEncoder.dispatchThreads(
             MTLSize(width: width, height: height, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
         )
         remapEncoder.endEncoding()
 
-        // This frame's calibration points are sampled and fit on the CPU
-        // asynchronously, updating calibrationScale/calibrationOffset for a
-        // LATER frame's remap above -- not this one. Reading the sampled
-        // buffer back now would mean waiting on this frame's own GPU work,
-        // exactly the stall Zip Depth (this node's usual upstream source)
-        // spent a long session eliminating. One frame of latency on the
-        // calibration coefficients is not visible for anchoring occlusion
-        // depth to a handful of landmark points.
-        self.encodeCalibrationSampling(
-            samplePipeline: samplePipeline,
-            relativeDepthTexture: relativeDepthImage.texture,
-            presentationWidth: width,
-            presentationHeight: height,
-            commandBuffer: commandBuffer
-        )
-
-        // `commandBuffer` is Fabric's shared per-frame buffer -- this node
-        // never waits on it, so it's still in flight when execute() returns.
-        // GraphRendererTextureCache recycles a managed FabricImage's texture
-        // the instant its last Swift reference drops, with no regard for
-        // whether the GPU is still using it. Keep both alive until this
-        // buffer's GPU work actually completes.
-        commandBuffer.addCompletedHandler { [inputImage = relativeDepthImage, outputImage] _ in
-            withExtendedLifetime((inputImage, outputImage)) {}
-        }
-
         self.outputSceneDepth.send(outputImage)
     }
 
-    private func encodeCalibrationSampling(
-        samplePipeline: MTLComputePipelineState,
-        relativeDepthTexture: MTLTexture,
-        presentationWidth: Int,
-        presentationHeight: Int,
-        commandBuffer: MTLCommandBuffer
-    )
-    {
-        let imagePoints = self.inputImagePoints.value ?? []
-        let knownDepths = self.inputKnownDepths.value ?? []
+    /// The fit feeds this invocation's GPU remap directly. There is no CPU readback,
+    /// shared delayed coefficient state, or Iterator-specific bookkeeping.
+    private func encodeCalibration(samplePipeline: MTLComputePipelineState,
+                                   relativeDepthTexture: MTLTexture,
+                                   presentationWidth: Int, presentationHeight: Int,
+                                   commandBuffer: MTLCommandBuffer) throws -> MTLBuffer {
+        let imagePoints = inputImagePoints.value ?? []
+        let knownDepths = inputKnownDepths.value ?? []
         let pointCount = min(imagePoints.count, knownDepths.count)
-        guard pointCount > 0 else { return }
-
-        // Inverts FacePoseAnalysisNode / HandPoseAnalysisNode's unit-coordinate
-        // convention (x in -1...1, y in -aspect...aspect, aspect = height/width)
-        // so points from those nodes land on the correct texel.
         let width = Float(presentationWidth)
         let height = Float(presentationHeight)
         let aspect = height / width
-        var pixelPoints = [simd_float2](repeating: .zero, count: pointCount)
-        for index in 0 ..< pointCount
-        {
-            let unitPoint = imagePoints[index]
-            pixelPoints[index] = simd_float2(
-                remap(unitPoint.x, -1.0, 1.0, 0.0, width),
-                remap(unitPoint.y, -aspect, aspect, 0.0, height)
-            )
+        var anchors: [simd_float4] = []
+        anchors.reserveCapacity(pointCount)
+        for index in 0..<pointCount {
+            let point = imagePoints[index]
+            anchors.append(simd_float4(remap(point.x, -1, 1, 0, width),
+                remap(point.y, -aspect, aspect, 0, height), knownDepths[index], 0))
         }
-        let knownDepthValues = Array(knownDepths.prefix(pointCount))
-
-        guard
-            let pixelPointsBuffer = self.context.device.makeBuffer(
-                bytes: pixelPoints,
-                length: pointCount * MemoryLayout<simd_float2>.stride
-            ),
-            let sampledValuesBuffer = self.context.device.makeBuffer(
-                length: pointCount * MemoryLayout<Float>.stride,
-                options: .storageModeShared
-            ),
-            let sampleEncoder = commandBuffer.makeComputeCommandEncoder()
-        else { return }
-
-        sampleEncoder.label = "Depth Calibration Sample"
-        sampleEncoder.setComputePipelineState(samplePipeline)
-        sampleEncoder.setTexture(relativeDepthTexture, index: 0)
-        sampleEncoder.setBuffer(pixelPointsBuffer, offset: 0, index: 0)
-        sampleEncoder.setBuffer(sampledValuesBuffer, offset: 0, index: 1)
-        sampleEncoder.dispatchThreads(
-            MTLSize(width: pointCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(
-                width: min(pointCount, samplePipeline.threadExecutionWidth),
-                height: 1,
-                depth: 1
-            )
-        )
-        sampleEncoder.endEncoding()
-
-        commandBuffer.addCompletedHandler { [weak self] _ in
-            let sampledRelativeDepths = Array(UnsafeBufferPointer(
-                start: sampledValuesBuffer.contents().assumingMemoryBound(to: Float.self),
-                count: pointCount
-            ))
-            self?.updateCalibration(relativeDepths: sampledRelativeDepths, knownDepths: knownDepthValues)
+        // One dummy element keeps empty-anchor storage valid; the fit returns identity.
+        if anchors.isEmpty { anchors.append(.zero) }
+        guard let anchorBuffer = context.device.makeBuffer(bytes: anchors,
+                length: anchors.count * MemoryLayout<simd_float4>.stride),
+              let coefficients = context.device.makeBuffer(length: MemoryLayout<simd_float2>.stride,
+                options: .storageModePrivate),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw FabricError(.execution(.outOfMemory), severity: .recoverable,
+                              message: "Could not allocate Depth Calibration fit storage")
         }
-    }
-
-    // Closed-form 1D least squares for metricDepth = scale * relativeDepth +
-    // offset. A single point can't solve two unknowns, so scale is fixed at
-    // 1 (pure shift) in that case.
-    private func updateCalibration(relativeDepths: [Float], knownDepths: [Float])
-    {
-        guard relativeDepths.count == knownDepths.count, relativeDepths.isEmpty == false else { return }
-
-        let count = Float(relativeDepths.count)
-        let meanRelative = relativeDepths.reduce(0, +) / count
-        let meanKnown = knownDepths.reduce(0, +) / count
-
-        let scale: Float
-        if relativeDepths.count < 2
-        {
-            scale = 1.0
-        }
-        else
-        {
-            var covariance: Float = 0
-            var variance: Float = 0
-            for index in 0 ..< relativeDepths.count
-            {
-                let relativeDelta = relativeDepths[index] - meanRelative
-                covariance += relativeDelta * (knownDepths[index] - meanKnown)
-                variance += relativeDelta * relativeDelta
-            }
-            scale = variance > 1e-6 ? covariance / variance : 1.0
-        }
-        let offset = meanKnown - scale * meanRelative
-
-        self.calibrationLock.lock()
-        self.calibrationScale = scale
-        self.calibrationOffset = offset
-        self.calibrationLock.unlock()
+        var count = UInt32(pointCount)
+        encoder.label = "Depth Calibration Fit"
+        encoder.setComputePipelineState(samplePipeline)
+        encoder.setTexture(relativeDepthTexture, index: 0)
+        encoder.setBuffer(anchorBuffer, offset: 0, index: 0)
+        encoder.setBuffer(coefficients, offset: 0, index: 1)
+        encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 2)
+        encoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        encoder.endEncoding()
+        return coefficients
     }
 }

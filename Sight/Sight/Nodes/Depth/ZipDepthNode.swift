@@ -261,10 +261,6 @@ public final class ZipDepthNode: Node
             commandBuffer: commandBuffer
         )
 
-        // Drops this frame's depth output (never calls outputDepthImage.send(),
-        // so downstream nodes keep whatever was last sent) instead of blocking
-        // if all maxFramesInFlight slots are already in flight on the GPU --
-        // matches every MediaPipe node's own no-backlog semantics.
         guard let frameCommandBuffer = commandBuffer as? MPSCommandBuffer else
         {
             throw FabricError(
@@ -279,7 +275,7 @@ public final class ZipDepthNode: Node
             commandBuffer: frameCommandBuffer
         ) else
         {
-            return
+            throw FabricError(.execution(.gpu), severity: .recoverable, message: "Model did not encode the requested invocation")
         }
 
         // modelOutputBuffer is already exactly modelSize.width ×
