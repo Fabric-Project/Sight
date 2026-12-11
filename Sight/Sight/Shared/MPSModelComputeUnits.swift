@@ -22,14 +22,6 @@ public enum MPSModelComputeUnits: String, Codable, CaseIterable, Sendable
         }
     }
 
-    static var labels: [String] { Self.allCases.map(\.label) }
-
-    init?(label: String)
-    {
-        guard let match = Self.allCases.first(where: { $0.label == label }) else { return nil }
-        self = match
-    }
-
     var mediaPipe: MediaPipeComputeUnits
     {
         switch self
@@ -67,9 +59,9 @@ public enum MPSModelComputeUnits: String, Codable, CaseIterable, Sendable
     }
 }
 
-/// The two build choices a node's model is loaded and cached by. Nodes expose
-/// them as separate settings (`modelPrecision`, `modelComputeUnits`) and pass
-/// them to their model together as this.
+/// The two build choices a node's model is loaded and cached by. Nodes hold
+/// them as fields of their settings value (`precision`, `computeUnits`) and
+/// pass them to their model together as this.
 struct MPSModelExecution: Equatable
 {
     let precision: MPSModelPrecision

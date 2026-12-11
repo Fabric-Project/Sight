@@ -31,7 +31,7 @@ import SwiftUI
 /// as in the MediaPipe nodes: see `encodeFrame`.
 public final class EfficientTAMTrackerNode: Node
 {
-    override public class var name: String { "MPS EfficientTAM Tracker" }
+    override public class var name: String { "EfficientTAM Tracker" }
     override public class var nodeType: Node.NodeType { .Image(imageType: .Analysis) }
     override public class var nodeExecutionMode: Node.ExecutionMode { .Processor }
     override public class var nodeTimeMode: Node.TimeMode { .TimeBase }
@@ -40,9 +40,9 @@ public final class EfficientTAMTrackerNode: Node
         "Tracks one object through video with EfficientTAM via Metal Performance Shaders Graph. Set Prompt Point on the object and fire Prompt to start tracking from the current frame. Forward-only, one object. Outputs a bilinearly projected 512x512 probability mask for optional downstream refinement, the object's region and centroid, and whether it is currently visible."
     }
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        super.registerPorts(context: context) +
+        super.registerPorts() +
         [
             ("inputImage", NodePort<FabricImage>(
                 name: "Image",
@@ -169,46 +169,58 @@ public final class EfficientTAMTrackerNode: Node
 
     private var preparedExecution: MPSModelExecution?
 
-    public private(set) var modelPrecision: MPSModelPrecision = .highQuality
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
-    public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
-
-    private enum ModelPrecisionCodingKeys: String, CodingKey
-    {
-        case modelPrecision
-        case modelComputeUnits
-        case inferenceTiming
-    }
+    /// How the model runs. Changed by apply(_:).
+    public private(set) var modelSettings: MPSModelSettings = .defaults
 
     public required init(context: Context)
     {
         super.init(context: context)
     }
 
-    public init(context: Context, modelPrecision: MPSModelPrecision, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine, inferenceTiming: MPSInferenceTiming = .synchronous)
+    public init(context: Context, settings: MPSModelSettings)
     {
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.inferenceTiming = inferenceTiming
+        self.modelSettings = settings
         super.init(context: context)
     }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: ModelPrecisionCodingKeys.self)
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
-        self.inferenceTiming = try container.decodeIfPresent(MPSInferenceTiming.self, forKey: .inferenceTiming) ?? .synchronous
+        self.modelSettings = (try? MPSModelSettings(from: decoder)) ?? .defaults
         try super.init(from: decoder)
     }
 
-    public override func encode(to encoder: Encoder) throws
+    override public var settings: (any NodeSettings)? { self.modelSettings }
+
+    /// A loaded tracker means execution is enabled: a change of model swaps
+    /// it now, and one that fails to load leaves the old tracker and the
+    /// settings as they were. A change of inference timing takes effect on
+    /// the next frame.
+    override public func apply(_ settings: any NodeSettings)
     {
-        try super.encode(to: encoder)
-        var container = encoder.container(keyedBy: ModelPrecisionCodingKeys.self)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
-        try container.encode(self.inferenceTiming, forKey: .inferenceTiming)
+        guard let settings = settings as? MPSModelSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        if settings != self.modelSettings
+        {
+            if self.tracker != nil
+            {
+                do
+                {
+                    try self.prepareModel(execution: settings.execution)
+                }
+                catch
+                {
+                    print("EfficientTAMTrackerNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            if settings.inferenceTiming != self.modelSettings.inferenceTiming
+            {
+                self.cancelPendingCompletions()
+            }
+            self.modelSettings = settings
+            self.markDirty()
+        }
+        super.apply(settings)
     }
 
     override public func providesSettingsView() -> Bool { true }
@@ -216,41 +228,21 @@ public final class EfficientTAMTrackerNode: Node
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MPSModelConfigurationSettingsView(options: [
-            MPSModelConfigurationOption(
-                label: "Precision",
-                choices: MPSModelPrecision.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                    set: { [weak self] value in
-                        guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                        self.apply(modelPrecision: precision)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Compute",
-                choices: MPSModelComputeUnits.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                    set: { [weak self] value in
-                        guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                        self.apply(modelComputeUnits: computeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Inference",
-                choices: MPSInferenceTiming.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.inferenceTiming ?? .synchronous).label },
-                    set: { [weak self] value in
-                        guard let self, let inferenceTiming = MPSInferenceTiming(label: value) else { return }
-                        self.apply(inferenceTiming: inferenceTiming)
-                    }
-                )
-            ),
-        ]))
+        self.performOnMainSync { AnyView(MPSModelSettingsView(model: self.settingsModel)) }
+    }
+
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<MPSModelSettings>?
+
+    private var settingsModel: MPSNodeSettingsModel<MPSModelSettings>
+    {
+        self.performOnMainSync
+        {
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: self.modelSettings)
+            self.settingsModelStorage = model
+            return model
+        }
     }
 
     override public func enableExecution(renderer: GraphRenderer) throws
@@ -300,7 +292,7 @@ public final class EfficientTAMTrackerNode: Node
         if let inputImage = self.inputImage.value
         {
             let frameTime = self.inputFrameTime.value ?? Float(executionInfo.timing.time)
-            let synchronous = self.inferenceTiming == .synchronous
+            let synchronous = self.modelSettings.inferenceTiming == .synchronous
 
             if let promptPoint = self.pendingPromptPoint
             {
@@ -511,60 +503,9 @@ public final class EfficientTAMTrackerNode: Node
         self.preparedExecution = execution
     }
 
-    private func apply(modelPrecision: MPSModelPrecision)
-    {
-        guard modelPrecision != self.modelPrecision else { return }
-        // A loaded tracker means execution is enabled: swap it now, keeping
-        // the old one if the new precision fails to load.
-        if self.tracker != nil
-        {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: modelPrecision, computeUnits: self.modelComputeUnits))
-            }
-            catch
-            {
-                print("EfficientTAMTrackerNode: could not apply precision: \(error)")
-                return
-            }
-        }
-        self.modelPrecision = modelPrecision
-        self.markDirty()
-    }
-
-    private func apply(modelComputeUnits: MPSModelComputeUnits)
-    {
-        guard modelComputeUnits != self.modelComputeUnits else { return }
-        // A loaded tracker means execution is enabled: swap it now, keeping
-        // the old one if the new compute units fail to load.
-        if self.tracker != nil
-        {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: self.modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("EfficientTAMTrackerNode: could not apply compute units: \(error)")
-                return
-            }
-        }
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
-    }
-
     private var modelExecution: MPSModelExecution
     {
-        MPSModelExecution(precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
-    }
-
-    /// Takes effect on the next frame; the model does not change.
-    private func apply(inferenceTiming: MPSInferenceTiming)
-    {
-        guard inferenceTiming != self.inferenceTiming else { return }
-        cancelPendingCompletions()
-        self.inferenceTiming = inferenceTiming
-        self.markDirty()
+        self.modelSettings.execution
     }
 
     // MARK: - Results

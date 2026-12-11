@@ -34,6 +34,8 @@
 		51C47000000000000000003A /* MPSEfficientTAM in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000038 /* MPSEfficientTAM */; };
 		51C47000000000000000003E /* MPSTAPNextPlusPlus in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000003C /* MPSTAPNextPlusPlus */; };
 		51C47000000000000000003F /* MPSTAPNextPlusPlus in Frameworks */ = {isa = PBXBuildFile; productRef = 51C47000000000000000003D /* MPSTAPNextPlusPlus */; };
+		51C470000000000000000043 /* MPSRTMPose in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000041 /* MPSRTMPose */; };
+		51C470000000000000000044 /* MPSRTMPose in Frameworks */ = {isa = PBXBuildFile; productRef = 51C470000000000000000042 /* MPSRTMPose */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -93,6 +95,7 @@
 			files = (
 				51C47000000000000000002A /* Fabric in Frameworks */,
 				51C47000000000000000002F /* MPSMediaPipe in Frameworks */,
+				51C470000000000000000043 /* MPSRTMPose in Frameworks */,
 				51C470000000000000000034 /* MPSZipDepth in Frameworks */,
 				51C470000000000000000039 /* MPSEfficientTAM in Frameworks */,
 				51C47000000000000000003E /* MPSTAPNextPlusPlus in Frameworks */,
@@ -105,6 +108,7 @@
 			files = (
 				51C47000000000000000002B /* Fabric in Frameworks */,
 				51C470000000000000000030 /* MPSMediaPipe in Frameworks */,
+				51C470000000000000000044 /* MPSRTMPose in Frameworks */,
 				51C470000000000000000035 /* MPSZipDepth in Frameworks */,
 				51C47000000000000000003A /* MPSEfficientTAM in Frameworks */,
 				51C47000000000000000003F /* MPSTAPNextPlusPlus in Frameworks */,
@@ -155,6 +159,7 @@
 			packageProductDependencies = (
 				51C470000000000000000028 /* Fabric */,
 				51C47000000000000000002D /* MPSMediaPipe */,
+				51C470000000000000000041 /* MPSRTMPose */,
 				51C470000000000000000032 /* MPSZipDepth */,
 				51C470000000000000000037 /* MPSEfficientTAM */,
 				51C47000000000000000003C /* MPSTAPNextPlusPlus */,
@@ -183,6 +188,7 @@
 			packageProductDependencies = (
 				51C470000000000000000029 /* Fabric */,
 				51C47000000000000000002E /* MPSMediaPipe */,
+				51C470000000000000000042 /* MPSRTMPose */,
 				51C470000000000000000033 /* MPSZipDepth */,
 				51C470000000000000000038 /* MPSEfficientTAM */,
 				51C47000000000000000003D /* MPSTAPNextPlusPlus */,
@@ -221,6 +227,7 @@
 			packageReferences = (
 				51C470000000000000000027 /* XCLocalSwiftPackageReference "../../Fabric" */,
 				51C47000000000000000002C /* XCLocalSwiftPackageReference "../../MPS-MediaPipe" */,
+				51C470000000000000000040 /* XCLocalSwiftPackageReference "../../MPS-RTMPose" */,
 				51C470000000000000000031 /* XCLocalSwiftPackageReference "../../MPS-ZipDepth" */,
 				51C470000000000000000036 /* XCLocalSwiftPackageReference "../../MPS-EfficientTAM" */,
 				51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */,
@@ -585,6 +592,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = "../../MPS-TAPNextPlusPlus";
 		};
+		51C470000000000000000040 /* XCLocalSwiftPackageReference "../../MPS-RTMPose" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../MPS-RTMPose";
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -637,6 +648,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 51C47000000000000000003B /* XCLocalSwiftPackageReference "../../MPS-TAPNextPlusPlus" */;
 			productName = MPSTAPNextPlusPlus;
+		};
+		51C470000000000000000041 /* MPSRTMPose */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000040 /* XCLocalSwiftPackageReference "../../MPS-RTMPose" */;
+			productName = MPSRTMPose;
+		};
+		51C470000000000000000042 /* MPSRTMPose */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 51C470000000000000000040 /* XCLocalSwiftPackageReference "../../MPS-RTMPose" */;
+			productName = MPSRTMPose;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

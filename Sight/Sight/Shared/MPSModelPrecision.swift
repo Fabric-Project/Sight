@@ -26,14 +26,6 @@ public enum MPSModelPrecision: String, Codable, CaseIterable, Sendable
         }
     }
 
-    static var labels: [String] { Self.allCases.map(\.label) }
-
-    init?(label: String)
-    {
-        guard let match = Self.allCases.first(where: { $0.label == label }) else { return nil }
-        self = match
-    }
-
     var mediaPipe: MediaPipePrecision
     {
         switch self

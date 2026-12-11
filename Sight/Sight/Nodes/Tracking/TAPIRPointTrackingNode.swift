@@ -13,18 +13,30 @@ import Satin
 import simd
 import SwiftUI
 
-public struct TAPIRPointTrackingSettings: Codable, Equatable
+/// The settings of a TAPIR Point Tracking node: the model's point capacity
+/// and refinement passes, and how the model runs.
+public struct TAPIRPointTrackingSettings: NodeSettings
 {
     public var pointCapacity: Int
     public var refinementCount: Int
+    public var precision: MPSModelPrecision
+    public var computeUnits: MPSModelComputeUnits
+    public var inferenceTiming: MPSInferenceTiming
 
-    public init(
-        pointCapacity: Int = 32,
-        refinementCount: Int = 1
-    )
+    public static let defaults = TAPIRPointTrackingSettings(pointCapacity: 32, refinementCount: 1, precision: .highQuality, computeUnits: .gpuAndNeuralEngine, inferenceTiming: .synchronous)
+
+    public init(pointCapacity: Int, refinementCount: Int, precision: MPSModelPrecision, computeUnits: MPSModelComputeUnits, inferenceTiming: MPSInferenceTiming)
     {
         self.pointCapacity = pointCapacity
         self.refinementCount = refinementCount
+        self.precision = precision
+        self.computeUnits = computeUnits
+        self.inferenceTiming = inferenceTiming
+    }
+
+    var execution: MPSModelExecution
+    {
+        MPSModelExecution(precision: self.precision, computeUnits: self.computeUnits)
     }
 }
 
@@ -38,7 +50,7 @@ public struct TAPIRPointTrackingSettings: Codable, Equatable
 /// image stream.
 public final class TAPIRPointTrackingNode: Node
 {
-    override public class var name: String { "MPS TAPIR Point Tracking" }
+    override public class var name: String { "TAPIR Point Tracking" }
     override public class var nodeType: Node.NodeType { .Image(imageType: .Analysis) }
     override public class var nodeExecutionMode: Node.ExecutionMode { .Processor }
     override public class var nodeTimeMode: Node.TimeMode { .None }
@@ -47,12 +59,12 @@ public final class TAPIRPointTrackingNode: Node
     }
 
     private static let modelSize: Float = 256
-    private static let pointCapacityOptions = ["1", "8", "16", "32", "64", "128", "256"]
-    private static let refinementOptions = ["1", "2", "3", "4"]
+    fileprivate static let pointCapacityOptions = ["1", "8", "16", "32", "64", "128", "256"]
+    fileprivate static let refinementOptions = ["1", "2", "3", "4"]
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        super.registerPorts(context: context) + [
+        super.registerPorts() + [
             ("inputImage", NodePort<FabricImage>(
                 name: "Image",
                 kind: .Inlet,
@@ -119,55 +131,58 @@ public final class TAPIRPointTrackingNode: Node
     private var lastResetValue = false
 
 
-    public private(set) var modelSettings: TAPIRPointTrackingSettings
-    public private(set) var modelPrecision: MPSModelPrecision
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
-    public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
+    /// The model's shape and how it runs. Changed by apply(_:).
+    public private(set) var modelSettings: TAPIRPointTrackingSettings = .defaults
     private var executionEnabled = false
-
-    private enum ModelSettingsCodingKeys: String, CodingKey
-    {
-        case modelSettings
-        case modelPrecision
-        case modelComputeUnits
-        case inferenceTiming
-    }
 
     public required init(context: Context)
     {
-        self.modelSettings = .init()
-        self.modelPrecision = .highQuality
         super.init(context: context)
     }
 
-    public init(context: Context, modelSettings: TAPIRPointTrackingSettings, modelPrecision: MPSModelPrecision = .highQuality, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine, inferenceTiming: MPSInferenceTiming = .synchronous)
+    public init(context: Context, settings: TAPIRPointTrackingSettings)
     {
-        self.modelSettings = modelSettings
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.inferenceTiming = inferenceTiming
+        self.modelSettings = settings
         super.init(context: context)
     }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        self.modelSettings = try container.decodeIfPresent(TAPIRPointTrackingSettings.self, forKey: .modelSettings)
-            ?? TAPIRPointTrackingSettings(pointCapacity: 32, refinementCount: 1)
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
-        self.inferenceTiming = try container.decodeIfPresent(MPSInferenceTiming.self, forKey: .inferenceTiming) ?? .synchronous
+        self.modelSettings = (try? TAPIRPointTrackingSettings(from: decoder)) ?? .defaults
         try super.init(from: decoder)
     }
 
-    public override func encode(to encoder: Encoder) throws
+    override public var settings: (any NodeSettings)? { self.modelSettings }
+
+    /// While execution is enabled a change of model swaps it now, and one that
+    /// fails to load leaves the old model and the settings as they were. A
+    /// change of inference timing takes effect on the next frame.
+    override public func apply(_ settings: any NodeSettings)
     {
-        try super.encode(to: encoder)
-        var container = encoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        try container.encode(self.modelSettings, forKey: .modelSettings)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
-        try container.encode(self.inferenceTiming, forKey: .inferenceTiming)
+        guard let settings = settings as? TAPIRPointTrackingSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        if settings != self.modelSettings
+        {
+            if self.executionEnabled
+            {
+                do
+                {
+                    try self.prepareModel(self.requestedConfiguration(for: settings))
+                }
+                catch
+                {
+                    print("TAPIRPointTrackingNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            if settings.inferenceTiming != self.modelSettings.inferenceTiming
+            {
+                self.cancelPendingCompletions()
+            }
+            self.modelSettings = settings
+            self.markDirty()
+        }
+        super.apply(settings)
     }
 
     override public func providesSettingsView() -> Bool { true }
@@ -175,72 +190,26 @@ public final class TAPIRPointTrackingNode: Node
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MPSModelConfigurationSettingsView(options: [
-            MPSModelConfigurationOption(
-                label: "Point Capacity",
-                choices: Self.pointCapacityOptions,
-                selection: Binding(
-                    get: { [weak self] in String(self?.modelSettings.pointCapacity ?? 32) },
-                    set: { [weak self] value in
-                        guard let self, let pointCapacity = Int(value) else { return }
-                        var settings = self.modelSettings
-                        settings.pointCapacity = pointCapacity
-                        self.apply(modelSettings: settings, modelPrecision: self.modelPrecision, modelComputeUnits: self.modelComputeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Refinement Passes",
-                choices: Self.refinementOptions,
-                selection: Binding(
-                    get: { [weak self] in String(self?.modelSettings.refinementCount ?? 1) },
-                    set: { [weak self] value in
-                        guard let self, let refinementCount = Int(value) else { return }
-                        var settings = self.modelSettings
-                        settings.refinementCount = refinementCount
-                        self.apply(modelSettings: settings, modelPrecision: self.modelPrecision, modelComputeUnits: self.modelComputeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Precision",
-                choices: MPSModelPrecision.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                    set: { [weak self] value in
-                        guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                        self.apply(modelSettings: self.modelSettings, modelPrecision: precision, modelComputeUnits: self.modelComputeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Compute",
-                choices: MPSModelComputeUnits.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                    set: { [weak self] value in
-                        guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                        self.apply(modelSettings: self.modelSettings, modelPrecision: self.modelPrecision, modelComputeUnits: computeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Inference",
-                choices: MPSInferenceTiming.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.inferenceTiming ?? .synchronous).label },
-                    set: { [weak self] value in
-                        guard let self, let inferenceTiming = MPSInferenceTiming(label: value) else { return }
-                        self.apply(inferenceTiming: inferenceTiming)
-                    }
-                )
-            ),
-        ]))
+        self.performOnMainSync { AnyView(TAPIRPointTrackingSettingsView(model: self.settingsModel)) }
+    }
+
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<TAPIRPointTrackingSettings>?
+
+    private var settingsModel: MPSNodeSettingsModel<TAPIRPointTrackingSettings>
+    {
+        self.performOnMainSync
+        {
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: self.modelSettings)
+            self.settingsModelStorage = model
+            return model
+        }
     }
 
     override public func enableExecution(renderer: GraphRenderer) throws
     {
-        try self.prepareModel(self.requestedConfiguration(for: self.modelSettings, precision: self.modelPrecision, computeUnits: self.modelComputeUnits))
+        try self.prepareModel(self.requestedConfiguration(for: self.modelSettings))
         self.executionEnabled = true
         try super.enableExecution(renderer: renderer)
     }
@@ -287,13 +256,13 @@ public final class TAPIRPointTrackingNode: Node
             return
         }
 
-        let configuration = self.requestedConfiguration(for: self.modelSettings, precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
+        let configuration = self.requestedConfiguration(for: self.modelSettings)
         try self.prepareModel(configuration)
         guard let model, let preprocessor else
         {
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "TAPIR model is unavailable")
         }
-        let synchronous = self.inferenceTiming == .synchronous
+        let synchronous = self.modelSettings.inferenceTiming == .synchronous
         guard let targetBuffer = commandBuffer as? MPSCommandBuffer else {
             throw GraphReadbackError.requiresRendererCommandBuffer
         }
@@ -362,44 +331,19 @@ public final class TAPIRPointTrackingNode: Node
 
     }
 
-    private func requestedConfiguration(for settings: TAPIRPointTrackingSettings, precision: MPSModelPrecision, computeUnits: MPSModelComputeUnits) -> PreparedConfiguration
+    private func requestedConfiguration(for settings: TAPIRPointTrackingSettings) -> PreparedConfiguration
     {
         return PreparedConfiguration(
             pointCapacity: Self.pointCapacityOptions.compactMap(Int.init).contains(settings.pointCapacity) ? settings.pointCapacity : 32,
             refinementCount: Self.refinementOptions.compactMap(Int.init).contains(settings.refinementCount) ? settings.refinementCount : 1,
-            computePrecision: precision.tapir,
-            computeUnits: computeUnits.tapir
+            computePrecision: settings.precision.tapir,
+            computeUnits: settings.computeUnits.tapir
         )
     }
 
-    private func apply(modelSettings: TAPIRPointTrackingSettings, modelPrecision: MPSModelPrecision, modelComputeUnits: MPSModelComputeUnits)
+    private var modelExecution: MPSModelExecution
     {
-        guard modelSettings != self.modelSettings || modelPrecision != self.modelPrecision || modelComputeUnits != self.modelComputeUnits else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(self.requestedConfiguration(for: modelSettings, precision: modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("TAPIRPointTrackingNode: could not apply model settings: \(error)")
-                return
-            }
-        }
-        self.modelSettings = modelSettings
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
-    }
-
-    /// Takes effect on the next frame; the model does not change.
-    private func apply(inferenceTiming: MPSInferenceTiming)
-    {
-        guard inferenceTiming != self.inferenceTiming else { return }
-        cancelPendingCompletions()
-        self.inferenceTiming = inferenceTiming
-        self.markDirty()
+        self.modelSettings.execution
     }
 
     private func prepareModel(_ requested: PreparedConfiguration) throws
@@ -519,5 +463,29 @@ public final class TAPIRPointTrackingNode: Node
     private static func sigmoid(_ value: Float) -> Float
     {
         1 / (1 + exp(-value))
+    }
+}
+
+private struct TAPIRPointTrackingSettingsView: View
+{
+    @Bindable var model: MPSNodeSettingsModel<TAPIRPointTrackingSettings>
+
+    var body: some View
+    {
+        Form
+        {
+            Picker("Point Capacity", selection: self.$model.settings.pointCapacity)
+            {
+                ForEach(TAPIRPointTrackingNode.pointCapacityOptions.compactMap(Int.init), id: \.self) { Text(String($0)).tag($0) }
+            }
+            Picker("Refinement Passes", selection: self.$model.settings.refinementCount)
+            {
+                ForEach(TAPIRPointTrackingNode.refinementOptions.compactMap(Int.init), id: \.self) { Text(String($0)).tag($0) }
+            }
+            MPSModelExecutionPickers(precision: self.$model.settings.precision,
+                                     computeUnits: self.$model.settings.computeUnits,
+                                     inferenceTiming: self.$model.settings.inferenceTiming)
+        }
+        .padding()
     }
 }

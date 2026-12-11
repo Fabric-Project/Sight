@@ -40,9 +40,9 @@ public class MPSGuidedFilterNode: Node
     override public class var nodeTimeMode: Node.TimeMode { .None }
     override public class var nodeDescription: String { "Fast edge-aware mask refinement. Fits scalar-mask coefficients against an RGB Guide at the Signal's resolution, then reconstructs at the Guide's presentation resolution." }
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        let ports = super.registerPorts(context: context)
+        let ports = super.registerPorts()
 
         return ports +
         [

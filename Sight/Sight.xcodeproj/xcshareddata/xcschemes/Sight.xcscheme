@@ -29,10 +29,20 @@
       shouldUseLaunchSchemeArgsEnv = "NO"
       shouldAutocreateTestPlan = "YES">
       <MacroExpansion>
-         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="51C47000000000000000000A" BuildableName="SightTests.xctest" BlueprintName="SightTests" ReferencedContainer="container:Sight.xcodeproj"/>
+         <BuildableReference
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "51C47000000000000000000A"
+            BuildableName = "SightTests.xctest"
+            BlueprintName = "SightTests"
+            ReferencedContainer = "container:Sight.xcodeproj">
+         </BuildableReference>
       </MacroExpansion>
       <EnvironmentVariables>
-         <EnvironmentVariable key="PACKAGE_RESOURCE_BUNDLE_PATH" value="$(BUILT_PRODUCTS_DIR)" isEnabled="YES"/>
+         <EnvironmentVariable
+            key = "PACKAGE_RESOURCE_BUNDLE_PATH"
+            value = "$(BUILT_PRODUCTS_DIR)"
+            isEnabled = "YES">
+         </EnvironmentVariable>
       </EnvironmentVariables>
       <Testables>
          <TestableReference

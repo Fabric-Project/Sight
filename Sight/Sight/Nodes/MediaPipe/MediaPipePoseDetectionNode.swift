@@ -60,8 +60,8 @@ public class MediaPipePoseDetectionNode: StrategyNode
 
     private static let allDynamicPortNames: Set<String> = [
         "inputPreviousRegionOfInterest", "inputPreviousRotation", "inputRedetectInterval",
-        "outputRegionOfInterest", "outputRotation", "outputKeypoints",
-        "inputMaxDetections", "outputRegionsOfInterest", "outputRotations",
+        "outputRegionOfInterest", "outputRotation", "outputKeypoints", "outputSubjectID",
+        "inputMaxDetections", "outputRegionsOfInterest", "outputRotations", "outputSubjectIDs",
     ]
 
     private static func dynamicPorts(for mode: MediaPipeDetectionMode) -> [(name: String, port: Fabric.Port)]
@@ -75,12 +75,14 @@ public class MediaPipePoseDetectionNode: StrategyNode
                 ("inputRedetectInterval", ParameterPort(parameter: IntParameter("Re-Detect Interval", Self.defaultRedetectInterval, 1, 240, .inputfield, "Forces a fresh detector run at least this often even while a tracked region is present, so a stale or wrong lock can recover — neither this node nor MediaPipe's own graph can otherwise notice tracking has drifted"))),
                 ("outputRegionOfInterest", NodePort<simd_float4>(name: "Region", kind: .Outlet, description: "The tracked/detected region, or the full frame (0,0,1,1) if nothing was detected")),
                 ("outputRotation", NodePort<Float>(name: "Rotation", kind: .Outlet, description: "Rotation for the tracked/detected region, or 0 if nothing was detected")),
+                ("outputSubjectID", NodePort<Int>(name: "Subject ID", kind: .Outlet, description: "Geometrically associated subject identity; not recognition.")),
                 ("outputKeypoints", NodePort<ContiguousArray<simd_float2>>(name: "Keypoints", kind: .Outlet, description: "The detection's 4 raw BlazePose keypoints (mid-hip center, full-body size/rotation point, mid-shoulder center, upper-body size/rotation point, in that order), in Fabric's unit coordinate space (-1...1 horizontally, -aspect...aspect vertically) — empty if nothing was detected")),
             ]
         case .multi:
             return [
                 ("inputMaxDetections", ParameterPort(parameter: IntParameter("Max Detections", 1, 1, 8, .inputfield, "Maximum number of bodies to detect"))),
-                ("outputRegionsOfInterest", NodePort<ContiguousArray<simd_float4>>(name: "Regions", kind: .Outlet, description: "Detected body regions, confidence-sorted descending, as (x, y, width, height) normalized bottom-left-origin rects")),
+                ("outputRegionsOfInterest", NodePort<ContiguousArray<simd_float4>>(name: "Regions", kind: .Outlet, description: "Detected body regions, ordered by associated subject identity, as (x, y, width, height) normalized bottom-left-origin rects")),
+                ("outputSubjectIDs", NodePort<ContiguousArray<Int>>(name: "Subject IDs", kind: .Outlet, description: "Subject identities aligned with Regions and Rotations. Missing subjects are omitted; array indices can shift.")),
                 ("outputRotations", NodePort<ContiguousArray<Float>>(name: "Rotations", kind: .Outlet, description: "In-plane rotation in radians per region (index-aligned with Regions) — mid-hip-to-body-size-point angle, MediaPipe's own convention (image-raster Y-down, independent of the region's bottom-left-origin coordinate convention)")),
             ]
         }
@@ -90,32 +92,35 @@ public class MediaPipePoseDetectionNode: StrategyNode
     {
         switch mode
         {
-        case .single: return ["inputImage", "inputPreviousRegionOfInterest", "inputPreviousRotation", "inputRedetectInterval", "outputRegionOfInterest", "outputRotation", "outputKeypoints", "outputDetectionCount"]
-        case .multi: return ["inputImage", "inputMaxDetections", "outputRegionsOfInterest", "outputRotations", "outputDetectionCount"]
+        case .single: return ["inputImage", "inputDetectionConfidence", "inputPreviousRegionOfInterest", "inputPreviousRotation", "inputRedetectInterval", "outputRegionOfInterest", "outputRotation", "outputKeypoints", "outputSubjectID", "outputDetectionCount"]
+        case .multi: return ["inputImage", "inputDetectionConfidence", "inputMaxDetections", "outputRegionsOfInterest", "outputRotations", "outputSubjectIDs", "outputDetectionCount"]
         }
     }
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        let ports = super.registerPorts(context: context)
+        let ports = super.registerPorts()
 
         return ports +
         [
             ("inputImage", NodePort<FabricImage>(name: "Image", kind: .Inlet, description: "Input image to detect a body in")),
+            ("inputDetectionConfidence", MediaPipeDetectionConfidence.makePort()),
             ("outputDetectionCount", NodePort<Int>(name: "Count", kind: .Outlet, description: "Number of bodies actually detected")),
         ]
     }
 
     public var inputImage: NodePort<FabricImage> { port(named: "inputImage") }
+    public var inputDetectionConfidence: ParameterPort<Float> { port(named: "inputDetectionConfidence") }
     public var outputDetectionCount: NodePort<Int> { port(named: "outputDetectionCount") }
 
-    public override func rebuildPorts(forStrategy strategy: String)
+    public override func rebuildPorts(forStrategy strategy: (any NodeStrategyOption)?)
     {
         cancelPendingCompletions()
+        subjectTracker.reset()
         needsInference = true
 
         super.rebuildPorts(forStrategy: strategy)
-        let mode = MediaPipeDetectionMode(rawValue: strategy) ?? .single
+        let mode = strategy as? MediaPipeDetectionMode ?? .single
         let wanted = Self.dynamicPorts(for: mode)
         let wantedNames = Set(wanted.map(\.name))
 
@@ -155,9 +160,10 @@ public class MediaPipePoseDetectionNode: StrategyNode
     private var model: MediaPipeMPSGraph?
     private var preparedExecution: MPSModelExecution?
 
-    public private(set) var modelPrecision: MPSModelPrecision = .highQuality
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
-    private typealias DecodedInferenceResult = [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]
+    /// How the model runs; the mode is the strategy. Changed by apply(_:).
+    public private(set) var modelSettings: MPSModelSettings = .defaults
+    private let subjectTracker = MediaPipeSubjectTracker(debugLabel: "Pose Detection")
+    private typealias DecodedInferenceResult = [MediaPipeSubjectDetection]
     private struct RecordedInferenceResult {
         let value: DecodedInferenceResult
         let presentationSize: simd_float2
@@ -175,72 +181,77 @@ public class MediaPipePoseDetectionNode: StrategyNode
         self.lastRects = result
     }
 
-    public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
-
-    private enum ModelPrecisionCodingKeys: String, CodingKey
-    {
-        case modelPrecision
-        case modelComputeUnits
-        case inferenceTiming
-    }
-
     public required init(context: Context)
     {
         super.init(context: context)
     }
 
-    public init(context: Context, mode: MediaPipeDetectionMode = .single, modelPrecision: MPSModelPrecision = .highQuality, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine, inferenceTiming: MPSInferenceTiming = .synchronous)
+    public init(context: Context, settings: MPSDetectionSettings)
     {
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.inferenceTiming = inferenceTiming
-        super.init(context: context, initialStrategy: mode.rawValue)
+        self.modelSettings = settings.model
+        super.init(context: context, initialStrategy: settings.strategy)
     }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: ModelPrecisionCodingKeys.self)
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
-        self.inferenceTiming = try container.decodeIfPresent(MPSInferenceTiming.self, forKey: .inferenceTiming) ?? .synchronous
+        self.modelSettings = (try? MPSModelSettings(from: decoder)) ?? .defaults
         try super.init(from: decoder)
     }
 
-    public override func encode(to encoder: Encoder) throws
+    override public var settings: (any NodeSettings)? { MPSDetectionSettings(strategy: self.strategyName, model: self.modelSettings) }
+
+    /// A loaded model means execution is enabled: a change of model swaps it
+    /// now, and one that fails to load leaves the old model and the settings
+    /// as they were. A change of inference timing takes effect on the next
+    /// frame.
+    override public func apply(_ settings: any NodeSettings)
     {
-        try super.encode(to: encoder)
-        var container = encoder.container(keyedBy: ModelPrecisionCodingKeys.self)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
-        try container.encode(self.inferenceTiming, forKey: .inferenceTiming)
+        guard let settings = settings as? MPSDetectionSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        let model = settings.model
+        if model != self.modelSettings
+        {
+            if self.model != nil
+            {
+                do
+                {
+                    try self.prepareModel(execution: model.execution)
+                }
+                catch
+                {
+                    print("MediaPipePoseDetectionNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            if model.inferenceTiming != self.modelSettings.inferenceTiming
+            {
+                self.cancelPendingCompletions()
+                self.subjectTracker.reset()
+                self.needsInference = true
+            }
+            self.modelSettings = model
+            self.markDirty()
+        }
+        super.apply(settings)
     }
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MediaPipeDetectionSettingsView(
-            strategyModel: self.strategySettingsModel,
-            precision: Binding(
-                get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                set: { [weak self] value in
-                    guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                    self.apply(modelPrecision: precision)
-                }
-            ),
-            computeUnits: Binding(
-                get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                set: { [weak self] value in
-                    guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                    self.apply(modelComputeUnits: computeUnits)
-                }
-            ),
-            inferenceTiming: Binding(
-                get: { [weak self] in (self?.inferenceTiming ?? .synchronous).label },
-                set: { [weak self] value in
-                    guard let self, let inferenceTiming = MPSInferenceTiming(label: value) else { return }
-                    self.apply(inferenceTiming: inferenceTiming)
-                }
-            )
-        ))
+        self.performOnMainSync { AnyView(MPSDetectionSettingsView(strategyModel: self.strategySettingsModel, model: self.settingsModel)) }
+    }
+
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<MPSDetectionSettings>?
+
+    private var settingsModel: MPSNodeSettingsModel<MPSDetectionSettings>
+    {
+        self.performOnMainSync
+        {
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: MPSDetectionSettings(strategy: self.strategyName, model: self.modelSettings))
+            self.settingsModelStorage = model
+            return model
+        }
     }
 
     override public func enableExecution(renderer: GraphRenderer) throws
@@ -251,6 +262,7 @@ public class MediaPipePoseDetectionNode: StrategyNode
 
     override public func stopExecution(renderer: GraphRenderer) throws {
         cancelPendingCompletions()
+        subjectTracker.reset()
         needsInference = true
         try super.stopExecution(renderer: renderer)
     }
@@ -263,66 +275,14 @@ public class MediaPipePoseDetectionNode: StrategyNode
         try super.disableExecution(renderer: renderer)
     }
 
-    private func apply(modelPrecision: MPSModelPrecision)
-    {
-        guard modelPrecision != self.modelPrecision else { return }
-        // A loaded model means execution is enabled: swap it now, keeping the
-        // old one if the new precision fails to load.
-        if self.model != nil
-        {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: modelPrecision, computeUnits: self.modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipePoseDetectionNode: could not apply precision: \(error)")
-                return
-            }
-        }
-        self.modelPrecision = modelPrecision
-        self.markDirty()
-    }
-
-    private func apply(modelComputeUnits: MPSModelComputeUnits)
-    {
-        guard modelComputeUnits != self.modelComputeUnits else { return }
-        // A loaded model means execution is enabled: swap it now, keeping the
-        // old one if the new compute units fail to load.
-        if self.model != nil
-        {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: self.modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipePoseDetectionNode: could not apply compute units: \(error)")
-                return
-            }
-        }
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
-    }
-
     private var modelExecution: MPSModelExecution
     {
-        MPSModelExecution(precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
+        self.modelSettings.execution
     }
 
-    /// Takes effect on the next frame; the model does not change.
-    private func apply(inferenceTiming: MPSInferenceTiming)
-    {
-        guard inferenceTiming != self.inferenceTiming else { return }
-        self.cancelPendingCompletions()
-        self.needsInference = true
-        self.inferenceTiming = inferenceTiming
-        self.markDirty()
-    }
-
-    private var lastRectsStorage: [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])] = []
+    private var lastRectsStorage: [MediaPipeSubjectDetection] = []
     /// Cached only on the graph execution owner; Metal callbacks never mutate it.
-    private var lastRects: [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]
+    private var lastRects: [MediaPipeSubjectDetection]
     {
         get
         {
@@ -338,8 +298,13 @@ public class MediaPipePoseDetectionNode: StrategyNode
     public override func execute(renderer: GraphRenderer, executionInfo: GraphExecutionInfo, renderPassDescriptor: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) throws
     {
         if inputImage.value == nil {
+            (findPort(named: "outputSubjectID") as NodePort<Int>?)?.send(nil)
+            (findPort(named: "outputSubjectIDs") as NodePort<ContiguousArray<Int>>?)?.send([])
             // A missing image in one iteration must not cancel other iterations' work.
-            if executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+            if executionInfo.iterationInfo == nil {
+                cancelPendingCompletions()
+                subjectTracker.reset()
+            }
             self.outputDetectionCount.send(nil)
             (findPort(named: "outputRegionOfInterest") as NodePort<simd_float4>?)?.send(nil)
             (findPort(named: "outputRotation") as NodePort<Float>?)?.send(nil)
@@ -365,24 +330,31 @@ public class MediaPipePoseDetectionNode: StrategyNode
                 {
                     self.framesSinceLastDetect += 1
                     let previousRotation = (findPort(named: "inputPreviousRotation") as NodePort<Float>?)?.value ?? 0
-                    self.lastRects = [(region: previousRegion, rotation: previousRotation, score: 1.0, keypoints: [])]
-                    self.publishDetections(mode: mode)
+                    self.lastRects = [MediaPipeSubjectDetection(region: previousRegion, rotation: previousRotation, score: 1.0, keypoints: [])]
+                    self.publishDetections(mode: mode, image: inputImage, frameNumber: executionInfo.timing.frameNumber, timestamp: executionInfo.timing.hostMediaTime)
                 }
                 else
                 {
                     self.framesSinceLastDetect = 0
-                    try self.detect(image: inputImage, maxDetections: 1, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
+                    try self.detect(image: inputImage, maxDetections: 1, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.modelSettings.inferenceTiming == .synchronous, frameNumber: executionInfo.timing.frameNumber, timestamp: executionInfo.timing.hostMediaTime)
                 }
 
             case .multi:
                 let maxDetections = max(1, (findPort(named: "inputMaxDetections") as ParameterPort<Int>?)?.value ?? 1)
-                try self.detect(image: inputImage, maxDetections: maxDetections, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.inferenceTiming == .synchronous)
+                try self.detect(image: inputImage, maxDetections: maxDetections, renderer: renderer, commandBuffer: commandBuffer, synchronous: self.modelSettings.inferenceTiming == .synchronous, frameNumber: executionInfo.timing.frameNumber, timestamp: executionInfo.timing.hostMediaTime)
             }
         }
 
     }
 
-    private func publishDetections(mode: MediaPipeDetectionMode) {
+    private func publishDetections(mode: MediaPipeDetectionMode, image: FabricImage, frameNumber: Int, timestamp: TimeInterval) {
+        for index in lastRectsStorage.indices {
+            let detection = lastRectsStorage[index]
+            lastRectsStorage[index].subjectID = subjectTracker.request(
+                region: detection.region, rotation: detection.rotation, imageSize: lastInferenceSize,
+                imageIdentity: ObjectIdentifier(image), frame: frameNumber, timestamp: timestamp).id
+        }
+        if mode == .multi { lastRectsStorage.sort { $0.subjectID < $1.subjectID } }
         let currentRects = self.lastRects
         let regions = ContiguousArray(currentRects.map(\.region))
         let rotations = ContiguousArray(currentRects.map(\.rotation))
@@ -390,11 +362,13 @@ public class MediaPipePoseDetectionNode: StrategyNode
         switch mode
         {
         case .single:
+            (findPort(named: "outputSubjectID") as NodePort<Int>?)?.send(currentRects.first?.subjectID)
             (findPort(named: "outputRegionOfInterest") as NodePort<simd_float4>?)?.send(regions.first ?? Self.fullFrameRegion)
             (findPort(named: "outputRotation") as NodePort<Float>?)?.send(rotations.first ?? 0)
             (findPort(named: "outputKeypoints") as NodePort<ContiguousArray<simd_float2>>?)?.send(self.unitKeypoints(currentRects.first?.keypoints ?? []))
 
         case .multi:
+            (findPort(named: "outputSubjectIDs") as NodePort<ContiguousArray<Int>>?)?.send(ContiguousArray(currentRects.map(\.subjectID)))
             (findPort(named: "outputRegionsOfInterest") as NodePort<ContiguousArray<simd_float4>>?)?.send(regions)
             (findPort(named: "outputRotations") as NodePort<ContiguousArray<Float>>?)?.send(rotations)
         }
@@ -430,7 +404,7 @@ public class MediaPipePoseDetectionNode: StrategyNode
 
     /// All modes encode onto Fabric's frame buffer in graph order. Per-request output storage
     /// stays immutable; the execution owner consumes results now or in a later frame.
-    private func detect(image: FabricImage, maxDetections: Int, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool) throws
+    private func detect(image: FabricImage, maxDetections: Int, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, frameNumber: Int, timestamp: TimeInterval) throws
     {
         let startTime = Date()
         try self.prepareModel(execution: self.modelExecution)
@@ -439,6 +413,8 @@ public class MediaPipePoseDetectionNode: StrategyNode
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe pose detection model is unavailable")
         }
         let outputBuffers = try self.outputBuffers(for: model)
+        // Capture the control with this request. Async decode must not read a later edit.
+        let minScore = MediaPipeDetectionConfidence.value(from: inputDetectionConfidence)
 
         // Letterbox: full image, no rotation, square side = max(iw, ih), centered.
         let presentationSize = image.presentationSize
@@ -459,10 +435,10 @@ public class MediaPipePoseDetectionNode: StrategyNode
             commandBuffer: targetBuffer
         )
 
-        func decodedRects(_ outputs: [[Float]]) -> [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]?
+        func decodedRects(_ outputs: [[Float]]) -> [MediaPipeSubjectDetection]?
         {
             guard outputs.count >= 2 else { return nil }
-            return Self.decodeRects(rawBoxes: outputs[0], rawScores: outputs[1], maxDetections: maxDetections, imageWidth: imageWidth, imageHeight: imageHeight)
+            return Self.decodeRects(rawBoxes: outputs[0], rawScores: outputs[1], maxDetections: maxDetections, imageWidth: imageWidth, imageHeight: imageHeight, minScore: minScore)
         }
 
         try MPSFrameEncoding.encode(model: model, inputBuffer: inputBuffer,
@@ -483,13 +459,13 @@ public class MediaPipePoseDetectionNode: StrategyNode
             }()
             let recorded = RecordedInferenceResult(value: value, presentationSize: capturedPresentationSize)
             self.applyReadbackResult(recorded)
-            self.publishDetections(mode: mode)
+            self.publishDetections(mode: mode, image: image, frameNumber: frameNumber, timestamp: timestamp)
         }
     }
 
-    private static func decodeRects(rawBoxes: [Float], rawScores: [Float], maxDetections: Int, imageWidth: Float, imageHeight: Float) -> [(region: simd_float4, rotation: Float, score: Float, keypoints: [simd_float2])]
+    private static func decodeRects(rawBoxes: [Float], rawScores: [Float], maxDetections: Int, imageWidth: Float, imageHeight: Float, minScore: Float) -> [MediaPipeSubjectDetection]
     {
-        let detections = MediaPipePoseDetector.decodeDetections(rawBoxes: rawBoxes, rawScores: rawScores, maxDetections: maxDetections, imageWidth: imageWidth, imageHeight: imageHeight)
+        let detections = MediaPipePoseDetector.decodeDetections(rawBoxes: rawBoxes, rawScores: rawScores, maxDetections: maxDetections, imageWidth: imageWidth, imageHeight: imageHeight, minScore: minScore)
 
         return detections.map { detection in
             // Convert (cx, cy, w, h) top-left-origin normalized -> Fabric's
@@ -504,7 +480,7 @@ public class MediaPipePoseDetectionNode: StrategyNode
             // keypoints are top-left-origin normalized full-image -- flip y
             // to match the region's bottom-left-origin convention.
             let keypointsBottomLeft = detection.keypoints.map { simd_float2($0.x, 1 - $0.y) }
-            return (region: regionBottomLeft, rotation: detection.rotation, score: detection.score, keypoints: keypointsBottomLeft)
+            return MediaPipeSubjectDetection(region: regionBottomLeft, rotation: detection.rotation, score: detection.score, keypoints: keypointsBottomLeft)
         }
     }
 
@@ -521,9 +497,12 @@ public class MediaPipePoseDetectionNode: StrategyNode
             device: self.context.device,
             outputWidth: MediaPipePoseDetector.detectSize,
             outputHeight: MediaPipePoseDetector.detectSize,
-            outputPixelRange: MediaPipePoseDetector.detectorPixelRange
+            outputPixelRange: MediaPipePoseDetector.detectorPixelRange,
+            // MediaPipe PoseDetectorGraph uses BORDER_ZERO for the letterboxed input.
+            borderMode: .zero
         )
         self.cancelPendingCompletions()
+        subjectTracker.reset()
         self.needsInference = true
         self.model = model
         self.preparedExecution = execution

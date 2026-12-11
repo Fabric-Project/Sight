@@ -12,19 +12,33 @@ import simd
 import MPSMediaPipe
 import SwiftUI
 
-public struct MediaPipeSelfieSegmentationSettings: Codable, Equatable
+/// The settings of a MediaPipe Selfie Segmentation node: the model variant,
+/// and how the model runs. The mask stays on the GPU, so there is no
+/// inference timing.
+public struct MediaPipeSelfieSegmentationSettings: NodeSettings
 {
-    public enum ModelVariant: String, Codable, CaseIterable
+    public enum ModelVariant: String, Codable, CaseIterable, Sendable
     {
         case general = "General"
         case landscape = "Landscape"
     }
 
     public var modelVariant: ModelVariant
+    public var precision: MPSModelPrecision
+    public var computeUnits: MPSModelComputeUnits
 
-    public init(modelVariant: ModelVariant = .general)
+    public static let defaults = MediaPipeSelfieSegmentationSettings(modelVariant: .general, precision: .highQuality, computeUnits: .gpuAndNeuralEngine)
+
+    public init(modelVariant: ModelVariant, precision: MPSModelPrecision, computeUnits: MPSModelComputeUnits)
     {
         self.modelVariant = modelVariant
+        self.precision = precision
+        self.computeUnits = computeUnits
+    }
+
+    var execution: MPSModelExecution
+    {
+        MPSModelExecution(precision: self.precision, computeUnits: self.computeUnits)
     }
 }
 
@@ -62,9 +76,9 @@ public class MediaPipeSelfieSegmentationNode: Node
 
     private typealias ModelVariant = MediaPipeSelfieSegmentation.Variant
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        let ports = super.registerPorts(context: context)
+        let ports = super.registerPorts()
 
         return ports +
         [
@@ -76,7 +90,8 @@ public class MediaPipeSelfieSegmentationNode: Node
     public var inputImage: NodePort<FabricImage> { port(named: "inputImage") }
     public var outputSegmentationMask: NodePort<FabricImage> { port(named: "outputSegmentationMask") }
 
-    public private(set) var modelSettings: MediaPipeSelfieSegmentationSettings
+    /// The model's shape and how it runs. Changed by apply(_:).
+    public private(set) var modelSettings: MediaPipeSelfieSegmentationSettings = .defaults
 
     /// Everything below is built for one variant's resolution and rebuilt
     /// together when the variant changes -- see `prepareModel`.
@@ -93,48 +108,50 @@ public class MediaPipeSelfieSegmentationNode: Node
     private var preparedExecution: MPSModelExecution?
     private var executionEnabled = false
 
-    public private(set) var modelPrecision: MPSModelPrecision
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
-
-    private enum ModelSettingsCodingKeys: String, CodingKey
-    {
-        case modelSettings
-        case modelPrecision
-        case modelComputeUnits
-    }
 
     public required init(context: Context)
     {
-        self.modelSettings = .init()
-        self.modelPrecision = .highQuality
         super.init(context: context)
     }
 
-    public init(context: Context, modelSettings: MediaPipeSelfieSegmentationSettings, modelPrecision: MPSModelPrecision = .highQuality, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine)
+    public init(context: Context, settings: MediaPipeSelfieSegmentationSettings)
     {
-        self.modelSettings = modelSettings
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
+        self.modelSettings = settings
         super.init(context: context)
     }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        self.modelSettings = try container.decodeIfPresent(MediaPipeSelfieSegmentationSettings.self, forKey: .modelSettings)
-            ?? MediaPipeSelfieSegmentationSettings(modelVariant: .general)
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
+        self.modelSettings = (try? MediaPipeSelfieSegmentationSettings(from: decoder)) ?? .defaults
         try super.init(from: decoder)
     }
 
-    public override func encode(to encoder: Encoder) throws
+    override public var settings: (any NodeSettings)? { self.modelSettings }
+
+    /// While execution is enabled a change of model swaps it now, and one that
+    /// fails to load leaves the old model and the settings as they were.
+    override public func apply(_ settings: any NodeSettings)
     {
-        try super.encode(to: encoder)
-        var container = encoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        try container.encode(self.modelSettings, forKey: .modelSettings)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
+        guard let settings = settings as? MediaPipeSelfieSegmentationSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        if settings != self.modelSettings
+        {
+            if self.executionEnabled
+            {
+                do
+                {
+                    try self.prepareModel(for: ModelVariant.from(settings.modelVariant.rawValue), execution: settings.execution)
+                }
+                catch
+                {
+                    print("MediaPipeSelfieSegmentationNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            self.modelSettings = settings
+            self.markDirty()
+        }
+        super.apply(settings)
     }
 
     override public func providesSettingsView() -> Bool { true }
@@ -142,41 +159,21 @@ public class MediaPipeSelfieSegmentationNode: Node
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MPSModelConfigurationSettingsView(options: [
-            MPSModelConfigurationOption(
-                label: "Model Variant",
-                choices: MediaPipeSelfieSegmentationSettings.ModelVariant.allCases.map(\.rawValue),
-                selection: Binding(
-                    get: { [weak self] in self?.modelSettings.modelVariant.rawValue ?? MediaPipeSelfieSegmentationSettings.ModelVariant.general.rawValue },
-                    set: { [weak self] value in
-                        guard let self, let variant = MediaPipeSelfieSegmentationSettings.ModelVariant(rawValue: value) else { return }
-                        self.apply(modelSettings: .init(modelVariant: variant))
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Precision",
-                choices: MPSModelPrecision.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                    set: { [weak self] value in
-                        guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                        self.apply(modelPrecision: precision)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Compute",
-                choices: MPSModelComputeUnits.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                    set: { [weak self] value in
-                        guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                        self.apply(modelComputeUnits: computeUnits)
-                    }
-                )
-            ),
-        ]))
+        self.performOnMainSync { AnyView(MediaPipeSelfieSegmentationSettingsView(model: self.settingsModel)) }
+    }
+
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<MediaPipeSelfieSegmentationSettings>?
+
+    private var settingsModel: MPSNodeSettingsModel<MediaPipeSelfieSegmentationSettings>
+    {
+        self.performOnMainSync
+        {
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: self.modelSettings)
+            self.settingsModelStorage = model
+            return model
+        }
     }
 
     override public func enableExecution(renderer: GraphRenderer) throws
@@ -315,65 +312,28 @@ public class MediaPipeSelfieSegmentationNode: Node
         ModelVariant.from(self.modelSettings.modelVariant.rawValue)
     }
 
-    private func apply(modelSettings: MediaPipeSelfieSegmentationSettings)
-    {
-        guard modelSettings != self.modelSettings else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: ModelVariant.from(modelSettings.modelVariant.rawValue), execution: self.modelExecution)
-            }
-            catch
-            {
-                print("MediaPipeSelfieSegmentationNode: could not apply model settings: \(error)")
-                return
-            }
-        }
-        self.modelSettings = modelSettings
-        self.markDirty()
-    }
-
-    private func apply(modelPrecision: MPSModelPrecision)
-    {
-        guard modelPrecision != self.modelPrecision else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: self.selectedVariant, execution: MPSModelExecution(precision: modelPrecision, computeUnits: self.modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipeSelfieSegmentationNode: could not apply precision: \(error)")
-                return
-            }
-        }
-        self.modelPrecision = modelPrecision
-        self.markDirty()
-    }
-
-    private func apply(modelComputeUnits: MPSModelComputeUnits)
-    {
-        guard modelComputeUnits != self.modelComputeUnits else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: self.selectedVariant, execution: MPSModelExecution(precision: self.modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipeSelfieSegmentationNode: could not apply compute units: \(error)")
-                return
-            }
-        }
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
-    }
-
     private var modelExecution: MPSModelExecution
     {
-        MPSModelExecution(precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
+        self.modelSettings.execution
+    }
+}
+
+private struct MediaPipeSelfieSegmentationSettingsView: View
+{
+    @Bindable var model: MPSNodeSettingsModel<MediaPipeSelfieSegmentationSettings>
+
+    var body: some View
+    {
+        Form
+        {
+            Picker("Model Variant", selection: self.$model.settings.modelVariant)
+            {
+                ForEach(MediaPipeSelfieSegmentationSettings.ModelVariant.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            MPSModelExecutionPickers(precision: self.$model.settings.precision,
+                                     computeUnits: self.$model.settings.computeUnits,
+                                     inferenceTiming: nil)
+        }
+        .padding()
     }
 }

@@ -13,9 +13,11 @@ import simd
 import MPSMediaPipe
 import SwiftUI
 
-public struct MediaPipePoseLandmarkSettings: Codable, Equatable
+/// The settings of a MediaPipe Pose Landmark node: the model tier, and how
+/// the model runs.
+public struct MediaPipePoseLandmarkSettings: NodeSettings
 {
-    public enum ModelTier: String, Codable, CaseIterable
+    public enum ModelTier: String, Codable, CaseIterable, Sendable
     {
         case lite = "Lite"
         case full = "Full"
@@ -23,10 +25,23 @@ public struct MediaPipePoseLandmarkSettings: Codable, Equatable
     }
 
     public var modelTier: ModelTier
+    public var precision: MPSModelPrecision
+    public var computeUnits: MPSModelComputeUnits
+    public var inferenceTiming: MPSInferenceTiming
 
-    public init(modelTier: ModelTier = .lite)
+    public static let defaults = MediaPipePoseLandmarkSettings(modelTier: .lite, precision: .highQuality, computeUnits: .gpuAndNeuralEngine, inferenceTiming: .synchronous)
+
+    public init(modelTier: ModelTier, precision: MPSModelPrecision, computeUnits: MPSModelComputeUnits, inferenceTiming: MPSInferenceTiming)
     {
         self.modelTier = modelTier
+        self.precision = precision
+        self.computeUnits = computeUnits
+        self.inferenceTiming = inferenceTiming
+    }
+
+    var execution: MPSModelExecution
+    {
+        MPSModelExecution(precision: self.precision, computeUnits: self.computeUnits)
     }
 }
 
@@ -50,7 +65,7 @@ public struct MediaPipePoseLandmarkSettings: Codable, Equatable
 /// node picking Regions[i]/Rotations[i] per iteration; an Array Append/
 /// Queue node collects each iteration's Landmarks back into an array).
 /// Iterator preserves the selected timing and restores deferred outputs per
-/// iteration. Smoothing is bypassed so unrelated subjects do not share a filter.
+/// iteration. Each associated subject owns its smoothing filters; supplied crops remain authoritative.
 public class MediaPipePoseLandmarkNode: Node
 {
     override public class var name: String { "MediaPipe Pose Landmarks" }
@@ -61,17 +76,19 @@ public class MediaPipePoseLandmarkNode: Node
 
     private typealias ModelTier = MediaPipePoseLandmarkProjection.ModelTier
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        let ports = super.registerPorts(context: context)
+        let ports = super.registerPorts()
 
         return ports +
         [
             ("inputImage", NodePort<FabricImage>(name: "Image", kind: .Inlet, description: "Input image to analyze for pose landmarks")),
             ("inputRegionOfInterest", NodePort<simd_float4>(name: "Region", kind: .Inlet, description: "Body region as (x, y, width, height) normalized bottom-left-origin — wire in from MediaPipe Pose Detection's Region output. Defaults to the full frame when unconnected.")),
+            ("inputSubjectID", NodePort<Int>(name: "Subject ID", kind: .Inlet, description: "Optional detector subject identity. Unconnected regions are associated geometrically.")),
             ("inputRotation", NodePort<Float>(name: "Rotation", kind: .Inlet, description: "In-plane rotation in radians — wire in from MediaPipe Pose Detection's Rotation output. Defaults to 0 (no rotation) when unconnected.")),
             ("inputEnableSmoothing", ParameterPort(parameter: BoolParameter("Smoothing", true, .toggle, "Temporally smooth landmarks with a One Euro filter. Disable to see the model's raw, unsmoothed output."))),
 
+            ("outputSubjectID", NodePort<Int>(name: "Subject ID", kind: .Outlet, description: "Identity associated with these landmarks; not a recognition identifier.")),
             ("outputLandmarks", NodePort<ContiguousArray<simd_float2>>(name: "Landmarks", kind: .Outlet, description: "All 33 BlazePose landmarks (see mediapipe's own topology: 0 nose, 1-6 eyes, 7-8 ears, 9-10 mouth, 11-22 shoulders/elbows/wrists/hands, 23-32 hips/knees/ankles/feet), in unit coordinates")),
             ("outputLandmarksScene", NodePort<ContiguousArray<simd_float3>>(name: "3D Landmarks", kind: .Outlet, description: "All 33 BlazePose landmarks (same order as Landmarks) as the model's metric, view-independent world shape, placed in Fabric's scene space so the default perspective camera sees it on top of the image: it keeps its metric size and only its position is fit to the image landmarks (weighted by each landmark's visibility), so a body that appears larger sits nearer the camera (larger z); a body 1 m away sits on the image plane. A true 3D shape, so x/y match Landmarks only approximately. Directly comparable against MediaPipe Face/Hand Landmarks' own 3D Landmarks output, so all three can be composited in one 3D scene — not physically metric, just a consistent shared space. Empty if nothing was detected.")),
             ("outputSegmentationMask", NodePort<FabricImage>(name: "Segmentation Mask", kind: .Outlet, description: "BlazePose's per-pixel person-segmentation confidence (sigmoid-activated), reprojected to full image space. Not temporally smoothed.")),
@@ -82,10 +99,13 @@ public class MediaPipePoseLandmarkNode: Node
 
     public var inputImage: NodePort<FabricImage> { port(named: "inputImage") }
     public var inputRegionOfInterest: NodePort<simd_float4> { port(named: "inputRegionOfInterest") }
+    public var inputSubjectID: NodePort<Int> { port(named: "inputSubjectID") }
+    public var outputSubjectID: NodePort<Int> { port(named: "outputSubjectID") }
     public var inputRotation: NodePort<Float> { port(named: "inputRotation") }
     public var inputEnableSmoothing: ParameterPort<Bool> { port(named: "inputEnableSmoothing") }
 
-    public private(set) var modelSettings: MediaPipePoseLandmarkSettings
+    /// The model's shape and how it runs. Changed by apply(_:).
+    public private(set) var modelSettings: MediaPipePoseLandmarkSettings = .defaults
 
     public var outputLandmarks: NodePort<ContiguousArray<simd_float2>> { port(named: "outputLandmarks") }
     public var outputLandmarksScene: NodePort<ContiguousArray<simd_float3>> { port(named: "outputLandmarksScene") }
@@ -103,8 +123,6 @@ public class MediaPipePoseLandmarkNode: Node
     private var preparedExecution: MPSModelExecution?
     private var executionEnabled = false
 
-    public private(set) var modelPrecision: MPSModelPrecision
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
     private typealias DecodedInferenceResult = (landmarks: [simd_float3], auxiliaryLandmarks: [simd_float3], worldLandmarks: [simd_float3], confidence: [Float], cropSize: simd_float2)
     private struct RecordedInferenceResult {
         let value: DecodedInferenceResult
@@ -126,59 +144,79 @@ public class MediaPipePoseLandmarkNode: Node
         self.lastCropSize = result.cropSize
     }
 
-    public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
 
     /// GPU-resident destinations for MediaPipeMPSGraph.encode()'s output
     /// tensors (landmarks, pose flag, segmentation) -- .storageModeShared so
     /// the completion handler can read them back without a CPU round-trip
     /// through submit(). Recreated when the active tier changes.
     private var segmentationMaskProjector: MediaPipeSegmentationMaskProjector?
-    private let landmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(debugLabel: "Pose")
-    private let worldLandmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(minCutoff: MediaPipeLandmarkSceneSpace.worldLandmarksSmoothingMinCutoff, beta: MediaPipeLandmarkSceneSpace.worldLandmarksSmoothingBeta)
+    private let subjectTracker = MediaPipeSubjectTracker(debugLabel: "Pose")
+    // Sample every subject in one frame per second, for the entire diagnostic run.
+    private let poseDiagnosticsEnabled = ProcessInfo.processInfo.environment["SIGHT_POSE_DIAGNOSTICS"] == "1"
+    private var nextDiagnosticTimestamp: TimeInterval = 0
+    private var diagnosticFrame: Int?
+    private var publishingDiagnosticRequest: MediaPipeSubjectTracker.Request?
 
-    private enum ModelSettingsCodingKeys: String, CodingKey
-    {
-        case modelSettings
-        case modelPrecision
-        case modelComputeUnits
-        case inferenceTiming
+    private var publishingSubject: MediaPipeSubjectTracker.Subject?
+    private var landmarksSmoothingFilter: MediaPipeLandmarksSmoothingFilter {
+        publishingSubject?.imageFilter ?? defaultLandmarksSmoothingFilter
     }
+    private var worldLandmarksSmoothingFilter: MediaPipeLandmarksSmoothingFilter {
+        publishingSubject?.worldFilter ?? defaultWorldLandmarksSmoothingFilter
+    }
+    private let defaultLandmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(debugLabel: "Pose")
+    private let defaultWorldLandmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(minCutoff: MediaPipeLandmarkSceneSpace.worldLandmarksSmoothingMinCutoff, beta: MediaPipeLandmarkSceneSpace.worldLandmarksSmoothingBeta)
 
     public required init(context: Context)
     {
-        self.modelSettings = .init()
-        self.modelPrecision = .highQuality
         super.init(context: context)
     }
 
-    public init(context: Context, modelSettings: MediaPipePoseLandmarkSettings, modelPrecision: MPSModelPrecision = .highQuality, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine, inferenceTiming: MPSInferenceTiming = .synchronous)
+    public init(context: Context, settings: MediaPipePoseLandmarkSettings)
     {
-        self.modelSettings = modelSettings
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.inferenceTiming = inferenceTiming
+        self.modelSettings = settings
         super.init(context: context)
     }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        self.modelSettings = try container.decodeIfPresent(MediaPipePoseLandmarkSettings.self, forKey: .modelSettings)
-            ?? MediaPipePoseLandmarkSettings(modelTier: .lite)
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
-        self.inferenceTiming = try container.decodeIfPresent(MPSInferenceTiming.self, forKey: .inferenceTiming) ?? .synchronous
+        self.modelSettings = (try? MediaPipePoseLandmarkSettings(from: decoder)) ?? .defaults
         try super.init(from: decoder)
     }
 
-    public override func encode(to encoder: Encoder) throws
+    override public var settings: (any NodeSettings)? { self.modelSettings }
+
+    /// While execution is enabled a change of model swaps it now, and one that
+    /// fails to load leaves the old model and the settings as they were. A
+    /// change of inference timing takes effect on the next frame.
+    override public func apply(_ settings: any NodeSettings)
     {
-        try super.encode(to: encoder)
-        var container = encoder.container(keyedBy: ModelSettingsCodingKeys.self)
-        try container.encode(self.modelSettings, forKey: .modelSettings)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
-        try container.encode(self.inferenceTiming, forKey: .inferenceTiming)
+        guard let settings = settings as? MediaPipePoseLandmarkSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        if settings != self.modelSettings
+        {
+            if self.executionEnabled
+            {
+                do
+                {
+                    try self.prepareModel(for: ModelTier.from(settings.modelTier.rawValue), execution: settings.execution)
+                }
+                catch
+                {
+                    print("MediaPipePoseLandmarkNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            if settings.inferenceTiming != self.modelSettings.inferenceTiming
+            {
+                self.cancelPendingCompletions()
+                self.subjectTracker.reset()
+                self.needsInference = true
+            }
+            self.modelSettings = settings
+            self.markDirty()
+        }
+        super.apply(settings)
     }
 
     override public func providesSettingsView() -> Bool { true }
@@ -186,52 +224,21 @@ public class MediaPipePoseLandmarkNode: Node
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MPSModelConfigurationSettingsView(options: [
-            MPSModelConfigurationOption(
-                label: "Model Tier",
-                choices: MediaPipePoseLandmarkSettings.ModelTier.allCases.map(\.rawValue),
-                selection: Binding(
-                    get: { [weak self] in self?.modelSettings.modelTier.rawValue ?? MediaPipePoseLandmarkSettings.ModelTier.lite.rawValue },
-                    set: { [weak self] value in
-                        guard let self, let tier = MediaPipePoseLandmarkSettings.ModelTier(rawValue: value) else { return }
-                        self.apply(modelSettings: .init(modelTier: tier))
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Precision",
-                choices: MPSModelPrecision.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                    set: { [weak self] value in
-                        guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                        self.apply(modelPrecision: precision)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Compute",
-                choices: MPSModelComputeUnits.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                    set: { [weak self] value in
-                        guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                        self.apply(modelComputeUnits: computeUnits)
-                    }
-                )
-            ),
-            MPSModelConfigurationOption(
-                label: "Inference",
-                choices: MPSInferenceTiming.labels,
-                selection: Binding(
-                    get: { [weak self] in (self?.inferenceTiming ?? .synchronous).label },
-                    set: { [weak self] value in
-                        guard let self, let inferenceTiming = MPSInferenceTiming(label: value) else { return }
-                        self.apply(inferenceTiming: inferenceTiming)
-                    }
-                )
-            ),
-        ]))
+        self.performOnMainSync { AnyView(MediaPipePoseLandmarkSettingsView(model: self.settingsModel)) }
+    }
+
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<MediaPipePoseLandmarkSettings>?
+
+    private var settingsModel: MPSNodeSettingsModel<MediaPipePoseLandmarkSettings>
+    {
+        self.performOnMainSync
+        {
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: self.modelSettings)
+            self.settingsModelStorage = model
+            return model
+        }
     }
 
     override public func enableExecution(renderer: GraphRenderer) throws
@@ -243,6 +250,7 @@ public class MediaPipePoseLandmarkNode: Node
 
     override public func stopExecution(renderer: GraphRenderer) throws {
         cancelPendingCompletions()
+        subjectTracker.reset()
         needsInference = true
         try super.stopExecution(renderer: renderer)
     }
@@ -270,15 +278,7 @@ public class MediaPipePoseLandmarkNode: Node
 
         }
     }
-    /// Real wall-clock time lastLandmarks was last actually set (stamped in
-    /// its setter above) -- NOT executionInfo.timing.time, which is the
-    /// render loop's own per-frame cadence and can run at a different rate
-    /// than genuinely new landmarks arrive under the async path. Feeding
-    /// the smoothing filter the render tick's own clock would make its
-    /// adaptive cutoff see a spurious near-zero-delta sample on every tick
-    /// where lastLandmarks is stale, then overestimate velocity on the
-    /// tick a real update lands (its dt would only span one tick instead
-    /// of the true time since the last genuine change).
+    /// Sample time captured when this inference was recorded, independent of callback delay.
     private var lastLandmarksTimestamp: CFTimeInterval
     {
 
@@ -326,14 +326,17 @@ public class MediaPipePoseLandmarkNode: Node
     {
         if inputImage.value == nil {
             // A missing image in one iteration must not cancel other iterations' work.
-            if executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+            if executionInfo.iterationInfo == nil {
+                cancelPendingCompletions()
+                subjectTracker.reset()
+            }
             clearLandmarkOutputs()
             return
         }
         let refreshInference = needsInference || super.isDirty
         needsInference = false
 
-        // One filter cannot smooth unrelated subjects; Iterator delivery remains asynchronous.
+        // Subjects keep independent filters; Iterator delivery remains asynchronous.
         let insideIterator = executionInfo.iterationInfo != nil
 
         if (self.inputImage.valueDidChange || refreshInference), let inputImage = self.inputImage.value
@@ -341,9 +344,9 @@ public class MediaPipePoseLandmarkNode: Node
             let region = self.inputRegionOfInterest.value ?? Self.fullFrameRegion
             let rotation = self.inputRotation.value ?? 0
             let tier = self.selectedTier
-            let synchronous = self.inferenceTiming == .synchronous
+            let synchronous = self.modelSettings.inferenceTiming == .synchronous
 
-            try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, tier: tier, renderer: renderer, commandBuffer: commandBuffer, synchronous: synchronous, insideIterator: insideIterator, enableSmoothing: self.inputEnableSmoothing.value ?? true)
+            try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, tier: tier, renderer: renderer, commandBuffer: commandBuffer, synchronous: synchronous, insideIterator: insideIterator, enableSmoothing: self.inputEnableSmoothing.value ?? true, frameNumber: executionInfo.timing.frameNumber, timestamp: executionInfo.timing.hostMediaTime)
         }
 
 
@@ -352,6 +355,7 @@ public class MediaPipePoseLandmarkNode: Node
     }
 
     private func clearLandmarkOutputs() {
+        outputSubjectID.send(nil)
         self.outputLandmarks.send(nil)
         self.outputLandmarksScene.send(nil)
         self.outputSegmentationMask.send(nil)
@@ -365,7 +369,6 @@ public class MediaPipePoseLandmarkNode: Node
             landmarksSmoothingFilter.reset()
             worldLandmarksSmoothingFilter.reset()
             clearLandmarkOutputs()
-            outputSegmentationMask.send(maskImage)
             return
         }
 
@@ -376,7 +379,7 @@ public class MediaPipePoseLandmarkNode: Node
         let world = self.lastWorldLandmarks
         let smoothedLandmarks: [simd_float3]
         let smoothedWorldLandmarks: [simd_float3]
-        if enableSmoothing && !insideIterator
+        if enableSmoothing && (!insideIterator || publishingSubject != nil)
         {
             let imageWidthPixels = self.lastInferenceSize.x
             let imageHeightPixels = self.lastInferenceSize.y
@@ -402,12 +405,33 @@ public class MediaPipePoseLandmarkNode: Node
             points.append(self.unitPoint(from: landmark, aspect: aspect))
         }
         self.outputLandmarks.send(points)
-        self.outputLandmarksScene.send(MediaPipeLandmarkSceneSpace.scenePoints(
+        self.outputSubjectID.send(publishingSubject?.id)
+        let scenePoints = MediaPipeLandmarkSceneSpace.scenePoints(
             imageLandmarks: smoothedLandmarks,
             worldLandmarks: smoothedWorldLandmarks,
             weights: world.confidence,
             aspect: aspect
-        ))
+        )
+        self.outputLandmarksScene.send(scenePoints)
+        if let request = publishingDiagnosticRequest {
+            let cameraDistance = PerspectiveCameraNode.defaultPosition.z
+            var errorSum: Float = 0
+            var maximumError: Float = 0
+            var validCount = 0
+            for index in scenePoints.indices {
+                let position = scenePoints[index]
+                let distance = cameraDistance - position.z
+                guard distance > .ulpOfOne else { continue }
+                let projected = simd_float2(position.x, position.y) * cameraDistance / distance
+                let errorPixels = simd_distance(projected, points[index]) * lastInferenceSize.x / 2
+                guard errorPixels.isFinite else { continue }
+                errorSum += errorPixels
+                maximumError = max(maximumError, errorPixels)
+                validCount += 1
+            }
+            let meanError = validCount > 0 ? errorSum / Float(validCount) : .nan
+            print("SightPoseProjection frame=\(request.frame) subject=\(request.id) meanPixels=\(meanError) maxPixels=\(maximumError) joints=\(validCount) image=\(lastInferenceSize)")
+        }
 
         if let tracked = MediaPipePoseLandmarkProjection.trackedRegion(from: self.lastAuxiliaryLandmarks, presentationSize: inImage.presentationSize)
         {
@@ -442,7 +466,7 @@ public class MediaPipePoseLandmarkNode: Node
 
     /// All modes encode onto Fabric's frame buffer in graph order. Per-request output storage
     /// stays immutable; the execution owner consumes results now or in a later frame.
-    private func detectLandmarks(image: FabricImage, region: simd_float4, rotation: Float, tier: ModelTier, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, insideIterator: Bool, enableSmoothing: Bool) throws
+    private func detectLandmarks(image: FabricImage, region detectorRegion: simd_float4, rotation detectorRotation: Float, tier: ModelTier, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, insideIterator: Bool, enableSmoothing: Bool, frameNumber: Int, timestamp: TimeInterval) throws
     {
         let startTime = Date()
         try self.prepareModel(for: tier, execution: self.modelExecution)
@@ -451,6 +475,16 @@ public class MediaPipePoseLandmarkNode: Node
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe pose landmark model is unavailable")
         }
         let outputBuffers = try self.outputBuffers(for: tier, model: model)
+
+        let request = subjectTracker.request(
+            region: detectorRegion, rotation: detectorRotation,
+            imageSize: simd_float2(Float(image.presentationSize.width), Float(image.presentationSize.height)),
+            imageIdentity: ObjectIdentifier(image), frame: frameNumber, timestamp: timestamp,
+            explicitID: inputSubjectID.value)
+        let region = request.crop.region
+        let rotation = request.crop.rotation
+        // Deferred values belong to an iteration slot; a changed subject must not inherit them.
+        if insideIterator && outputSubjectID.value != request.id { clearLandmarkOutputs() }
 
         let center = simd_float2(region.x + region.z / 2, region.y + region.w / 2)
         let size = simd_float2(region.z, region.w)
@@ -501,7 +535,26 @@ public class MediaPipePoseLandmarkNode: Node
                 return (decoded.landmarks, decoded.auxiliaryLandmarks, decoded.worldLandmarks, decoded.landmarkConfidence, size)
             }()
             let recorded = RecordedInferenceResult(value: value, presentationSize: capturedPresentationSize)
+            guard request.beginCompletion() else { return }
+            self.publishingSubject = request.subject
+            defer {
+                self.publishingSubject = nil
+                self.publishingDiagnosticRequest = nil
+            }
+            let tracked = MediaPipePoseLandmarkProjection.trackedRegion(from: value.auxiliaryLandmarks, presentationSize: image.presentationSize)
+            if self.poseDiagnosticsEnabled && request.timestamp >= self.nextDiagnosticTimestamp {
+                self.diagnosticFrame = request.frame
+                self.nextDiagnosticTimestamp = request.timestamp + 1
+            }
+            if self.poseDiagnosticsEnabled && self.diagnosticFrame == request.frame {
+                self.publishingDiagnosticRequest = request
+                let nose = value.landmarks.first
+                let hips: simd_float3? = value.landmarks.count > 24
+                    ? (value.landmarks[23] + value.landmarks[24]) / 2 : nil
+                print("SightPose frame=\(request.frame) subject=\(request.id) tier=\(tier.rawValue) cropSource=input presence=\(outputs[1].first ?? -1) detector=\(detectorRegion) detectorRotation=\(detectorRotation) crop=\(request.crop.region) cropRotation=\(request.crop.rotation) nose=\(String(describing: nose)) hips=\(String(describing: hips)) feedback=\(String(describing: tracked))")
+            }
             self.applyReadbackResult(recorded)
+            self.lastLandmarksTimestampStorage = request.timestamp
             self.publishLandmarks(inImage: image, insideIterator: insideIterator, enableSmoothing: enableSmoothing, maskImage: maskImage)
         }
     }
@@ -580,6 +633,7 @@ public class MediaPipePoseLandmarkNode: Node
         )
 
         self.cancelPendingCompletions()
+        subjectTracker.reset()
         self.needsInference = true
         self.model = model
         self.preprocessor = preprocessor
@@ -591,6 +645,7 @@ public class MediaPipePoseLandmarkNode: Node
     private func releasePreparedModel()
     {
         cancelPendingCompletions()
+        subjectTracker.reset()
         needsInference = true
 
         self.model = nil
@@ -600,76 +655,9 @@ public class MediaPipePoseLandmarkNode: Node
         self.preparedExecution = nil
     }
 
-    private func apply(modelSettings: MediaPipePoseLandmarkSettings)
-    {
-        guard modelSettings != self.modelSettings else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: ModelTier.from(modelSettings.modelTier.rawValue), execution: self.modelExecution)
-            }
-            catch
-            {
-                print("MediaPipePoseLandmarkNode: could not apply model settings: \(error)")
-                return
-            }
-        }
-        self.modelSettings = modelSettings
-        self.markDirty()
-    }
-
-    private func apply(modelPrecision: MPSModelPrecision)
-    {
-        guard modelPrecision != self.modelPrecision else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: self.selectedTier, execution: MPSModelExecution(precision: modelPrecision, computeUnits: self.modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipePoseLandmarkNode: could not apply precision: \(error)")
-                return
-            }
-        }
-        self.modelPrecision = modelPrecision
-        self.markDirty()
-    }
-
-    private func apply(modelComputeUnits: MPSModelComputeUnits)
-    {
-        guard modelComputeUnits != self.modelComputeUnits else { return }
-        if self.executionEnabled
-        {
-            do
-            {
-                try self.prepareModel(for: self.selectedTier, execution: MPSModelExecution(precision: self.modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipePoseLandmarkNode: could not apply compute units: \(error)")
-                return
-            }
-        }
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
-    }
-
     private var modelExecution: MPSModelExecution
     {
-        MPSModelExecution(precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
-    }
-
-    /// Takes effect on the next frame; the model does not change.
-    private func apply(inferenceTiming: MPSInferenceTiming)
-    {
-        guard inferenceTiming != self.inferenceTiming else { return }
-        self.cancelPendingCompletions()
-        self.needsInference = true
-        self.inferenceTiming = inferenceTiming
-        self.markDirty()
+        self.modelSettings.execution
     }
 
     /// `landmark` is normalized full-image, bottom-left origin.
@@ -677,5 +665,25 @@ public class MediaPipePoseLandmarkNode: Node
     {
         simd_float2(remap(landmark.x, 0.0, 1.0, -1.0, 1.0),
                     remap(landmark.y, 0.0, 1.0, -aspect, aspect))
+    }
+}
+
+private struct MediaPipePoseLandmarkSettingsView: View
+{
+    @Bindable var model: MPSNodeSettingsModel<MediaPipePoseLandmarkSettings>
+
+    var body: some View
+    {
+        Form
+        {
+            Picker("Model Tier", selection: self.$model.settings.modelTier)
+            {
+                ForEach(MediaPipePoseLandmarkSettings.ModelTier.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            MPSModelExecutionPickers(precision: self.$model.settings.precision,
+                                     computeUnits: self.$model.settings.computeUnits,
+                                     inferenceTiming: self.$model.settings.inferenceTiming)
+        }
+        .padding()
     }
 }

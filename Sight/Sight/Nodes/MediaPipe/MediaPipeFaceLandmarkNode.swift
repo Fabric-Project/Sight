@@ -17,20 +17,34 @@ import MPSMediaPipe
 import SatinCore
 #endif
 
-/// Which of MediaPipeFaceLandmarkNode's optional outputs (Geometry,
-/// Transform) are present -- reshapes the node's port count, so it lives in
-/// Settings rather than as a runtime value. Both default to off: most graphs
-/// only want 2D/Scene-Space landmarks, and neither output is free to compute
-/// (a Procrustes solve against the canonical face model).
-public struct MediaPipeFaceLandmarkOutputSettings: Codable, Equatable
+/// The settings of a MediaPipe Face Landmark node: which optional outputs
+/// (Geometry, Transform) are present, and how the model runs. The outputs
+/// reshape the node's port count, so they live in Settings rather than as
+/// runtime values. Both default to off: most graphs only want 2D/Scene-Space
+/// landmarks, and neither output is free to compute (a Procrustes solve
+/// against the canonical face model).
+public struct MediaPipeFaceLandmarkSettings: NodeSettings
 {
     public var enableGeometry: Bool
     public var enableTransform: Bool
+    public var precision: MPSModelPrecision
+    public var computeUnits: MPSModelComputeUnits
+    public var inferenceTiming: MPSInferenceTiming
 
-    public init(enableGeometry: Bool = false, enableTransform: Bool = false)
+    public static let defaults = MediaPipeFaceLandmarkSettings(enableGeometry: false, enableTransform: false, model: .defaults)
+
+    public init(enableGeometry: Bool, enableTransform: Bool, model: MPSModelSettings)
     {
         self.enableGeometry = enableGeometry
         self.enableTransform = enableTransform
+        self.precision = model.precision
+        self.computeUnits = model.computeUnits
+        self.inferenceTiming = model.inferenceTiming
+    }
+
+    public var model: MPSModelSettings
+    {
+        MPSModelSettings(precision: self.precision, computeUnits: self.computeUnits, inferenceTiming: self.inferenceTiming)
     }
 }
 
@@ -76,17 +90,19 @@ public class MediaPipeFaceLandmarkNode: Node
     override public class var nodeTimeMode: Node.TimeMode { .None }
     override public class var nodeDescription: String { "Runs MediaPipe's FaceMesh landmark model (468 points), via MPSGraph, against a region + rotation from MediaPipe Face Detection (test/comparison path, separate from FacePoseAnalysisNode/RTMPose)." }
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        let ports = super.registerPorts(context: context)
+        let ports = super.registerPorts()
 
         return ports +
         [
             ("inputImage", NodePort<FabricImage>(name: "Image", kind: .Inlet, description: "Input image to analyze for face landmarks")),
             ("inputRegionOfInterest", NodePort<simd_float4>(name: "Region", kind: .Inlet, description: "Face region as (x, y, width, height) normalized bottom-left-origin — wire in from MediaPipe Face Detection's Region output. Defaults to the full frame when unconnected.")),
+            ("inputSubjectID", NodePort<Int>(name: "Subject ID", kind: .Inlet, description: "Optional detector subject identity. Unconnected regions are associated geometrically.")),
             ("inputRotation", NodePort<Float>(name: "Rotation", kind: .Inlet, description: "In-plane rotation in radians — wire in from MediaPipe Face Detection's Rotation output. Defaults to 0 (no rotation) when unconnected.")),
             ("inputEnableSmoothing", ParameterPort(parameter: BoolParameter("Smoothing", true, .toggle, "Temporally smooth landmarks with a One Euro filter. Disable to see the model's raw, unsmoothed output."))),
 
+            ("outputSubjectID", NodePort<Int>(name: "Subject ID", kind: .Outlet, description: "Identity associated with these landmarks; not a recognition identifier.")),
             ("outputLandmarks", NodePort<ContiguousArray<simd_float2>>(name: "Landmarks", kind: .Outlet, description: "All 468 FaceMesh landmarks, in FaceMesh's own canonical index order, in unit coordinates")),
             ("outputLandmarksScene", NodePort<ContiguousArray<simd_float3>>(name: "3D Landmarks", kind: .Outlet, description: "All 468 FaceMesh landmarks (same order as Landmarks) as the canonical face model fit to this frame, placed in Fabric's scene space so the default perspective camera sees it on top of the image: it keeps its metric size and only its position is fit to the image landmarks, so a face that appears larger sits nearer the camera (larger z); a face 1 m away sits on the image plane. A true 3D shape, so x/y match Landmarks only approximately. Directly comparable against MediaPipe Hand/Pose Landmarks' own 3D Landmarks output, so all three can be composited in one 3D scene — not physically metric, just a consistent shared space. Empty if nothing was detected.")),
             ("outputTrackedRegionOfInterest", NodePort<simd_float4>(name: "Tracked Region", kind: .Outlet, description: "This frame's landmarks re-expressed as a region for tracking the same face next frame, matching MediaPipe Face Detection's Tracked Region inlet. Sent as nil (not a stale rect) whenever this frame's presence gate fails.")),
@@ -112,6 +128,8 @@ public class MediaPipeFaceLandmarkNode: Node
 
     public var inputImage: NodePort<FabricImage> { port(named: "inputImage") }
     public var inputRegionOfInterest: NodePort<simd_float4> { port(named: "inputRegionOfInterest") }
+    public var inputSubjectID: NodePort<Int> { port(named: "inputSubjectID") }
+    public var outputSubjectID: NodePort<Int> { port(named: "outputSubjectID") }
     public var inputRotation: NodePort<Float> { port(named: "inputRotation") }
     public var inputEnableSmoothing: ParameterPort<Bool> { port(named: "inputEnableSmoothing") }
 
@@ -120,38 +138,14 @@ public class MediaPipeFaceLandmarkNode: Node
     public var outputTrackedRegionOfInterest: NodePort<simd_float4> { port(named: "outputTrackedRegionOfInterest") }
     public var outputTrackedRotation: NodePort<Float> { port(named: "outputTrackedRotation") }
 
-    /// Present only when Output Settings enables them -- see outputSettings.
+    /// Present only when Settings enables them -- see modelSettings.
     public var outputGeometry: NodePort<Geometry>? { findPort(named: Self.geometryPortName) }
     public var outputTransform: NodePort<simd_float4x4>? { findPort(named: Self.transformPortName) }
 
-    // MARK: - Output Settings (Geometry/Transform port presence)
+    // MARK: - Settings
 
-    var outputSettings: MediaPipeFaceLandmarkOutputSettings
-    {
-        didSet
-        {
-            guard oldValue != outputSettings else { return }
-            let previous = oldValue
-
-            if let graph
-            {
-                graph.withoutUndoRegistration {
-                    self.rebuildOptionalPorts(for: self.outputSettings)
-                }
-                graph.undoManager?.registerUndo(withTarget: self) { node in
-                    node.outputSettings = previous
-                }
-                graph.undoManager?.setActionName("Change Face Landmark Output Settings")
-            }
-            else
-            {
-                self.rebuildOptionalPorts(for: self.outputSettings)
-            }
-        }
-    }
-
-    public private(set) var modelPrecision: MPSModelPrecision = .highQuality
-    public private(set) var modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine
+    /// Which optional outputs are present and how the model runs. Changed by apply(_:).
+    public private(set) var modelSettings: MediaPipeFaceLandmarkSettings = .defaults
     private typealias DecodedInferenceResult = (landmarks: [simd_float3], region: simd_float4)
     private struct RecordedInferenceResult {
         let value: DecodedInferenceResult
@@ -171,66 +165,95 @@ public class MediaPipeFaceLandmarkNode: Node
         self.lastRegion = result.region
     }
 
-    public private(set) var inferenceTiming: MPSInferenceTiming = .synchronous
     private var preparedExecution: MPSModelExecution?
-
-    private enum OutputSettingsCodingKeys: String, CodingKey
-    {
-        case outputSettings
-        case modelPrecision
-        case modelComputeUnits
-        case inferenceTiming
-    }
 
     public required init(from decoder: any Decoder) throws
     {
-        let container = try decoder.container(keyedBy: OutputSettingsCodingKeys.self)
-        let decoded = try container.decodeIfPresent(MediaPipeFaceLandmarkOutputSettings.self, forKey: .outputSettings)
-
-        // Initializing assignment -- didSet does not fire here, matching the
-        // plain-creation path (ports are (re)built by rebuildOptionalPorts below).
-        self.outputSettings = decoded ?? MediaPipeFaceLandmarkOutputSettings()
-        self.modelPrecision = try container.decodeIfPresent(MPSModelPrecision.self, forKey: .modelPrecision) ?? .highQuality
-        self.modelComputeUnits = try container.decodeIfPresent(MPSModelComputeUnits.self, forKey: .modelComputeUnits) ?? .gpuAndNeuralEngine
-        self.inferenceTiming = try container.decodeIfPresent(MPSInferenceTiming.self, forKey: .inferenceTiming) ?? .synchronous
+        self.modelSettings = (try? MediaPipeFaceLandmarkSettings(from: decoder)) ?? .defaults
 
         try super.init(from: decoder)
 
         // Rebuild from the restored settings, evicting any dynamic port left
         // over from whatever settings the document was saved with.
-        self.rebuildOptionalPorts(for: self.outputSettings)
-    }
-
-    public override func encode(to encoder: Encoder) throws
-    {
-        try super.encode(to: encoder)
-
-        var container = encoder.container(keyedBy: OutputSettingsCodingKeys.self)
-        try container.encode(self.outputSettings, forKey: .outputSettings)
-        try container.encode(self.modelPrecision, forKey: .modelPrecision)
-        try container.encode(self.modelComputeUnits, forKey: .modelComputeUnits)
-        try container.encode(self.inferenceTiming, forKey: .inferenceTiming)
+        self.rebuildOptionalPorts(for: self.modelSettings)
     }
 
     public required init(context: Context)
     {
-        self.outputSettings = MediaPipeFaceLandmarkOutputSettings()
         super.init(context: context)
-        self.rebuildOptionalPorts(for: self.outputSettings)
+        self.rebuildOptionalPorts(for: self.modelSettings)
     }
 
-    /// Designated init for programmatic construction with specific initial output settings.
-    public init(context: Context, outputSettings: MediaPipeFaceLandmarkOutputSettings, modelPrecision: MPSModelPrecision = .highQuality, modelComputeUnits: MPSModelComputeUnits = .gpuAndNeuralEngine, inferenceTiming: MPSInferenceTiming = .synchronous)
+    public init(context: Context, settings: MediaPipeFaceLandmarkSettings)
     {
-        self.outputSettings = outputSettings
-        self.modelPrecision = modelPrecision
-        self.modelComputeUnits = modelComputeUnits
-        self.inferenceTiming = inferenceTiming
+        self.modelSettings = settings
         super.init(context: context)
-        self.rebuildOptionalPorts(for: self.outputSettings)
+        self.rebuildOptionalPorts(for: self.modelSettings)
     }
 
-    private func rebuildOptionalPorts(for settings: MediaPipeFaceLandmarkOutputSettings)
+    override public var settings: (any NodeSettings)? { self.modelSettings }
+
+    /// A loaded model means execution is enabled: a change of model swaps it
+    /// now, and one that fails to load leaves the old model and the settings
+    /// as they were. A change of inference timing takes effect on the next
+    /// frame.
+    override public func apply(_ settings: any NodeSettings)
+    {
+        guard let settings = settings as? MediaPipeFaceLandmarkSettings else { return }
+        defer { self.performOnMainAsync { [weak self] in self?.settingsModelStorage?.refreshFromNode() } }
+        let previous = self.modelSettings
+        if settings.model != previous.model
+        {
+            if self.model != nil
+            {
+                do
+                {
+                    try self.prepareModel(execution: settings.model.execution)
+                }
+                catch
+                {
+                    print("MediaPipeFaceLandmarkNode: could not apply model settings: \(error)")
+                    return
+                }
+            }
+            if settings.inferenceTiming != previous.inferenceTiming
+            {
+                self.cancelPendingCompletions()
+                self.subjectTracker.reset()
+                self.needsInference = true
+            }
+            self.markDirty()
+        }
+        self.modelSettings = settings
+        if settings.enableGeometry != previous.enableGeometry || settings.enableTransform != previous.enableTransform
+        {
+            // A removed port registers its own undo; recordSettingsChange records the step.
+            if let graph
+            {
+                graph.withoutUndoRegistration { self.rebuildOptionalPorts(for: settings) }
+            }
+            else
+            {
+                self.rebuildOptionalPorts(for: settings)
+            }
+        }
+        super.apply(settings)
+    }
+
+    /// A change of optional outputs is an undo step. See Node.recordSettingsChange(from:).
+    override public func recordSettingsChange(from previous: any NodeSettings)
+    {
+        guard let graph,
+              let previous = previous as? MediaPipeFaceLandmarkSettings,
+              previous.enableGeometry != self.modelSettings.enableGeometry || previous.enableTransform != self.modelSettings.enableTransform
+        else { return }
+        graph.undoManager?.registerUndo(withTarget: self) { node in
+            node.setSettings(previous)
+        }
+        graph.undoManager?.setActionName("Change Face Landmark Output Settings")
+    }
+
+    private func rebuildOptionalPorts(for settings: MediaPipeFaceLandmarkSettings)
     {
         if settings.enableGeometry
         {
@@ -264,118 +287,26 @@ public class MediaPipeFaceLandmarkNode: Node
 
     override public func settingsView() -> AnyView
     {
-        AnyView(MediaPipeFaceLandmarkOutputSettingsView(
-            model: self.outputSettingsModel,
-            precision: Binding(
-                get: { [weak self] in (self?.modelPrecision ?? .highQuality).label },
-                set: { [weak self] value in
-                    guard let self, let precision = MPSModelPrecision(label: value) else { return }
-                    self.apply(modelPrecision: precision)
-                }
-            ),
-            computeUnits: Binding(
-                get: { [weak self] in (self?.modelComputeUnits ?? .gpuAndNeuralEngine).label },
-                set: { [weak self] value in
-                    guard let self, let computeUnits = MPSModelComputeUnits(label: value) else { return }
-                    self.apply(modelComputeUnits: computeUnits)
-                }
-            ),
-            inferenceTiming: Binding(
-                get: { [weak self] in (self?.inferenceTiming ?? .synchronous).label },
-                set: { [weak self] value in
-                    guard let self, let inferenceTiming = MPSInferenceTiming(label: value) else { return }
-                    self.apply(inferenceTiming: inferenceTiming)
-                }
-            )
-        ))
+        self.performOnMainSync { AnyView(MediaPipeFaceLandmarkSettingsView(model: self.settingsModel)) }
     }
 
-    private func apply(modelPrecision: MPSModelPrecision)
-    {
-        guard modelPrecision != self.modelPrecision else { return }
-        // A loaded model means execution is enabled: swap it now, keeping the
-        // old one if the new precision fails to load.
-        if self.model != nil
-        {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: modelPrecision, computeUnits: self.modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipeFaceLandmarkNode: could not apply precision: \(error)")
-                return
-            }
-        }
-        self.modelPrecision = modelPrecision
-        self.markDirty()
-    }
+    /// Nil until a settings view asks for it.
+    private var settingsModelStorage: MPSNodeSettingsModel<MediaPipeFaceLandmarkSettings>?
 
-    private func apply(modelComputeUnits: MPSModelComputeUnits)
+    private var settingsModel: MPSNodeSettingsModel<MediaPipeFaceLandmarkSettings>
     {
-        guard modelComputeUnits != self.modelComputeUnits else { return }
-        // A loaded model means execution is enabled: swap it now, keeping the
-        // old one if the new compute units fail to load.
-        if self.model != nil
+        self.performOnMainSync
         {
-            do
-            {
-                try self.prepareModel(execution: MPSModelExecution(precision: self.modelPrecision, computeUnits: modelComputeUnits))
-            }
-            catch
-            {
-                print("MediaPipeFaceLandmarkNode: could not apply compute units: \(error)")
-                return
-            }
+            if let model = self.settingsModelStorage { return model }
+            let model = MPSNodeSettingsModel(node: self, settings: self.modelSettings)
+            self.settingsModelStorage = model
+            return model
         }
-        self.modelComputeUnits = modelComputeUnits
-        self.markDirty()
     }
 
     private var modelExecution: MPSModelExecution
     {
-        MPSModelExecution(precision: self.modelPrecision, computeUnits: self.modelComputeUnits)
-    }
-
-    /// Takes effect on the next frame; the model does not change.
-    private func apply(inferenceTiming: MPSInferenceTiming)
-    {
-        guard inferenceTiming != self.inferenceTiming else { return }
-        self.cancelPendingCompletions()
-        self.needsInference = true
-        self.inferenceTiming = inferenceTiming
-        self.markDirty()
-    }
-
-    private lazy var outputSettingsModel = OutputSettingsModel(node: self)
-
-    @Observable final class OutputSettingsModel
-    {
-        var enableGeometry: Bool
-        {
-            didSet
-            {
-                guard let node, enableGeometry != node.outputSettings.enableGeometry else { return }
-                node.outputSettings.enableGeometry = enableGeometry
-            }
-        }
-        var enableTransform: Bool
-        {
-            didSet
-            {
-                guard let node, enableTransform != node.outputSettings.enableTransform else { return }
-                node.outputSettings.enableTransform = enableTransform
-            }
-        }
-
-        private weak var node: MediaPipeFaceLandmarkNode?
-
-        init(node: MediaPipeFaceLandmarkNode)
-        {
-            self.node = node
-            self.enableGeometry = node.outputSettings.enableGeometry
-            self.enableTransform = node.outputSettings.enableTransform
-        }
+        self.modelSettings.model.execution
     }
 
     private static let fullFrameRegion = simd_float4(0, 0, 1, 1)
@@ -388,7 +319,12 @@ public class MediaPipeFaceLandmarkNode: Node
     /// tensors -- .storageModeShared so the completion handler can read them
     /// back without a CPU round-trip through submit().
     private var model: MediaPipeMPSGraph?
-    private let landmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(debugLabel: "Face")
+    private let subjectTracker = MediaPipeSubjectTracker(debugLabel: "Face")
+    private var publishingSubject: MediaPipeSubjectTracker.Subject?
+    private var landmarksSmoothingFilter: MediaPipeLandmarksSmoothingFilter {
+        publishingSubject?.imageFilter ?? defaultLandmarksSmoothingFilter
+    }
+    private let defaultLandmarksSmoothingFilter = MediaPipeLandmarksSmoothingFilter(debugLabel: "Face")
     private var faceMeshGeometry: FaceMeshGeometry?
 
     private var lastLandmarksStorage: [simd_float3] = []
@@ -403,6 +339,7 @@ public class MediaPipeFaceLandmarkNode: Node
 
     override public func stopExecution(renderer: GraphRenderer) throws {
         cancelPendingCompletions()
+        subjectTracker.reset()
         needsInference = true
         try super.stopExecution(renderer: renderer)
     }
@@ -428,15 +365,7 @@ public class MediaPipeFaceLandmarkNode: Node
 
         }
     }
-    /// Real wall-clock time lastLandmarks was last actually set (stamped in
-    /// its setter above) -- NOT executionInfo.timing.time, which is the
-    /// render loop's own per-frame cadence and can run at a different rate
-    /// than genuinely new landmarks arrive under the async path. Feeding
-    /// the smoothing filter the render tick's own clock would make its
-    /// adaptive cutoff see a spurious near-zero-delta sample on every tick
-    /// where lastLandmarks is stale, then overestimate velocity on the
-    /// tick a real update lands (its dt would only span one tick instead
-    /// of the true time since the last genuine change).
+    /// Sample time captured when this inference was recorded, independent of callback delay.
     private var lastLandmarksTimestamp: CFTimeInterval
     {
 
@@ -463,23 +392,26 @@ public class MediaPipeFaceLandmarkNode: Node
     {
         if inputImage.value == nil {
             // A missing image in one iteration must not cancel other iterations' work.
-            if executionInfo.iterationInfo == nil { cancelPendingCompletions() }
+            if executionInfo.iterationInfo == nil {
+                cancelPendingCompletions()
+                subjectTracker.reset()
+            }
             clearLandmarkOutputs()
             return
         }
         let refreshInference = needsInference || super.isDirty
         needsInference = false
 
-        // One filter cannot smooth unrelated subjects; Iterator delivery remains asynchronous.
+        // Subjects keep independent filters; Iterator delivery remains asynchronous.
         let insideIterator = executionInfo.iterationInfo != nil
 
         if (self.inputImage.valueDidChange || refreshInference), let inputImage = self.inputImage.value
         {
             let region = self.inputRegionOfInterest.value ?? Self.fullFrameRegion
             let rotation = self.inputRotation.value ?? 0
-            let synchronous = self.inferenceTiming == .synchronous
+            let synchronous = self.modelSettings.inferenceTiming == .synchronous
 
-            try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, renderer: renderer, commandBuffer: commandBuffer, synchronous: synchronous, insideIterator: insideIterator, enableSmoothing: self.inputEnableSmoothing.value ?? true)
+            try self.detectLandmarks(image: inputImage, region: region, rotation: rotation, renderer: renderer, commandBuffer: commandBuffer, synchronous: synchronous, insideIterator: insideIterator, enableSmoothing: self.inputEnableSmoothing.value ?? true, frameNumber: executionInfo.timing.frameNumber, timestamp: executionInfo.timing.hostMediaTime)
         }
 
 
@@ -488,6 +420,7 @@ public class MediaPipeFaceLandmarkNode: Node
     }
 
     private func clearLandmarkOutputs() {
+        outputSubjectID.send(nil)
         self.outputLandmarks.send(nil)
         self.outputLandmarksScene.send(nil)
         self.outputTrackedRegionOfInterest.send(nil)
@@ -506,7 +439,7 @@ public class MediaPipeFaceLandmarkNode: Node
         }
 
         let smoothedLandmarks: [simd_float3]
-        if enableSmoothing && !insideIterator
+        if enableSmoothing && (!insideIterator || publishingSubject != nil)
         {
             let imageWidthPixels = self.lastInferenceSize.x
             let imageHeightPixels = self.lastInferenceSize.y
@@ -529,6 +462,7 @@ public class MediaPipeFaceLandmarkNode: Node
             points.append(self.unitPoint(from: landmark, aspect: aspect))
         }
         self.outputLandmarks.send(points)
+        self.outputSubjectID.send(publishingSubject?.id)
 
         // 3D Landmarks, Geometry and Transform all come from one placement:
         // the canonical face model at its metric size, positioned -- depth
@@ -590,7 +524,7 @@ public class MediaPipeFaceLandmarkNode: Node
 
     /// All modes encode onto Fabric's frame buffer in graph order. Per-request output storage
     /// stays immutable; the execution owner consumes results now or in a later frame.
-    private func detectLandmarks(image: FabricImage, region: simd_float4, rotation: Float, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, insideIterator: Bool, enableSmoothing: Bool) throws
+    private func detectLandmarks(image: FabricImage, region detectorRegion: simd_float4, rotation detectorRotation: Float, renderer: GraphRenderer, commandBuffer: MTLCommandBuffer, synchronous: Bool, insideIterator: Bool, enableSmoothing: Bool, frameNumber: Int, timestamp: TimeInterval) throws
     {
         let startTime = Date()
         try self.prepareModel(execution: self.modelExecution)
@@ -599,6 +533,16 @@ public class MediaPipeFaceLandmarkNode: Node
             throw FabricError(.execution(.gpu), severity: .recoverable, message: "MediaPipe face landmark model is unavailable")
         }
         let outputBuffers = try self.outputBuffers(for: model)
+
+        let request = subjectTracker.request(
+            region: detectorRegion, rotation: detectorRotation,
+            imageSize: simd_float2(Float(image.presentationSize.width), Float(image.presentationSize.height)),
+            imageIdentity: ObjectIdentifier(image), frame: frameNumber, timestamp: timestamp,
+            explicitID: inputSubjectID.value)
+        let region = request.crop.region
+        let rotation = request.crop.rotation
+        // Deferred values belong to an iteration slot; a changed subject must not inherit them.
+        if insideIterator && outputSubjectID.value != request.id { clearLandmarkOutputs() }
 
         let center = simd_float2(region.x + region.z / 2, region.y + region.w / 2)
         let size = simd_float2(region.z, region.w)
@@ -637,7 +581,11 @@ public class MediaPipeFaceLandmarkNode: Node
                 return (projectedLandmarks(outputs), region)
             }()
             let recorded = RecordedInferenceResult(value: value, presentationSize: capturedPresentationSize)
+            guard request.beginCompletion() else { return }
+            self.publishingSubject = request.subject
+            defer { self.publishingSubject = nil }
             self.applyReadbackResult(recorded)
+            self.lastLandmarksTimestampStorage = request.timestamp
             self.publishLandmarks(inImage: image, insideIterator: insideIterator, enableSmoothing: enableSmoothing)
         }
     }
@@ -681,6 +629,7 @@ public class MediaPipeFaceLandmarkNode: Node
             outputHeight: Int(MediaPipeFaceLandmarkProjection.landmarkSize)
         )
         self.cancelPendingCompletions()
+        subjectTracker.reset()
         self.needsInference = true
         self.model = model
         self.preparedExecution = execution
@@ -755,34 +704,19 @@ private final class FaceMeshGeometry: SatinGeometry
     }
 }
 
-private struct MediaPipeFaceLandmarkOutputSettingsView: View
+private struct MediaPipeFaceLandmarkSettingsView: View
 {
-    @Bindable var model: MediaPipeFaceLandmarkNode.OutputSettingsModel
-    let precision: Binding<String>
-    let computeUnits: Binding<String>
-    let inferenceTiming: Binding<String>
+    @Bindable var model: MPSNodeSettingsModel<MediaPipeFaceLandmarkSettings>
 
     var body: some View
     {
         Form
         {
-            Toggle("Geometry Output", isOn: $model.enableGeometry)
-            Toggle("Transform Output", isOn: $model.enableTransform)
-            MPSModelConfigurationPicker(option: MPSModelConfigurationOption(
-                label: "Precision",
-                choices: MPSModelPrecision.labels,
-                selection: self.precision
-            ))
-            MPSModelConfigurationPicker(option: MPSModelConfigurationOption(
-                label: "Compute",
-                choices: MPSModelComputeUnits.labels,
-                selection: self.computeUnits
-            ))
-            MPSModelConfigurationPicker(option: MPSModelConfigurationOption(
-                label: "Inference",
-                choices: MPSInferenceTiming.labels,
-                selection: self.inferenceTiming
-            ))
+            Toggle("Geometry Output", isOn: self.$model.settings.enableGeometry)
+            Toggle("Transform Output", isOn: self.$model.settings.enableTransform)
+            MPSModelExecutionPickers(precision: self.$model.settings.precision,
+                                     computeUnits: self.$model.settings.computeUnits,
+                                     inferenceTiming: self.$model.settings.inferenceTiming)
         }
         .padding()
     }

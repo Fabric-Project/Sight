@@ -22,15 +22,8 @@ public enum MPSInferenceTiming: String, Codable, CaseIterable, Sendable
         }
     }
 
-    public var resultDeliveryMode: GPUResultDeliveryMode {
-        self == .synchronous ? .sameFrame : .nextFrame
-    }
-
-    static var labels: [String] { Self.allCases.map(\.label) }
-
-    init?(label: String)
-    {
-        guard let match = Self.allCases.first(where: { $0.label == label }) else { return nil }
-        self = match
+    /// The Fabric execution policy this timing is (`NodeExecutionPolicy`).
+    public var executionPolicy: Node.ExecutionPolicy {
+        self == .synchronous ? .synchronous : .asynchronous
     }
 }

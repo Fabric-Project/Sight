@@ -31,9 +31,9 @@ public final class DepthCalibrationNode: Node
         "Calibrates affine-invariant relative depth (e.g. Zip Depth) into Satin's reverse-Z scene depth, using image-space points with known metric depth as calibration anchors."
     }
 
-    override public class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)]
+    override public class func registerPorts() -> [(name: String, port: Fabric.Port)]
     {
-        super.registerPorts(context: context) + [
+        super.registerPorts() + [
             ("inputRelativeDepth", NodePort<FabricImage>(
                 name: "Relative Depth",
                 kind: .Inlet,

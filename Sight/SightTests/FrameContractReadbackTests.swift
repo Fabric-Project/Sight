@@ -12,10 +12,53 @@ import MPSZipDepth
 struct FrameContractReadbackTests {
     @Test("Saved inference timing maps to the shared Fabric policy")
     func timingCompatibility() throws {
-        #expect(MPSInferenceTiming.synchronous.resultDeliveryMode == .sameFrame)
-        #expect(MPSInferenceTiming.asynchronous.resultDeliveryMode == .nextFrame)
+        #expect(MPSInferenceTiming.synchronous.executionPolicy == .synchronous)
+        #expect(MPSInferenceTiming.asynchronous.executionPolicy == .asynchronous)
         #expect(try JSONDecoder().decode(MPSInferenceTiming.self, from: Data("\"synchronous\"".utf8)) == .synchronous)
         #expect(try JSONDecoder().decode(MPSInferenceTiming.self, from: Data("\"asynchronous\"".utf8)) == .asynchronous)
+    }
+
+    @Test("Detector confidence survives document decode and interactive edits", arguments: ["pose", "hand", "shortFace", "fullFace"])
+    func detectionConfidenceRoundTrip(detector: String) throws {
+        let harness = try #require(GraphExecutionTestHarness())
+        let node: Node
+        switch detector {
+        case "hand": node = MediaPipeHandDetectionNode(context: harness.context,
+            settings: MPSDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue, model: .defaults))
+        case "shortFace": node = MediaPipeFaceDetectionNode(context: harness.context,
+            settings: MediaPipeFaceDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue, detectorVariant: .shortRange, model: .defaults))
+        case "fullFace": node = MediaPipeFaceDetectionNode(context: harness.context,
+            settings: MediaPipeFaceDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue, detectorVariant: .fullRange, model: .defaults))
+        default: node = MediaPipePoseDetectionNode(context: harness.context,
+            settings: MPSDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue, model: .defaults))
+        }
+        let confidence = try #require(node.findPort(named: "inputDetectionConfidence") as? ParameterPort<Float>)
+        #expect(confidence.value == (detector == "fullFace" ? 0.6 : 0.5))
+        #expect((confidence.parameter as? FloatParameter)?.defaultValue == (detector == "fullFace" ? 0.6 : 0.5))
+        confidence.value = 0.2
+        let data = try JSONEncoder().encode(node)
+        let decoder = JSONDecoder()
+        decoder.context = DecoderContext(documentContext: harness.context)
+        let restored = try decoder.decode(type(of: node), from: data)
+        let restoredConfidence = try #require(restored.findPort(named: "inputDetectionConfidence") as? ParameterPort<Float>)
+        #expect(restoredConfidence.value == 0.2)
+        #expect(restored.ports.filter { $0.id == restoredConfidence.id }.count == 1)
+        restored.markClean()
+        let parameter = try #require(restoredConfidence.parameter as? FloatParameter)
+        #expect(parameter.defaultValue == (detector == "fullFace" ? 0.6 : 0.5))
+        parameter.value = 0.3
+        #expect(restored.isDirty)
+        #expect(restoredConfidence.valueDidChange)
+        #expect(restoredConfidence.value == 0.3)
+
+        if detector == "fullFace" {
+            var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let ports = try #require(legacy["ports"] as? [[String: Any]])
+            legacy["ports"] = ports.filter { ($0["name"] as? String) != "inputDetectionConfidence" }
+            let oldDocument = try decoder.decode(type(of: node), from: JSONSerialization.data(withJSONObject: legacy))
+            let migrated = try #require(oldDocument.findPort(named: "inputDetectionConfidence") as? ParameterPort<Float>)
+            #expect(migrated.value == 0.6, "Old full-range face documents retain their former cutoff")
+        }
     }
 
     @Test("Crop allocation never drains earlier frame work")
@@ -158,7 +201,7 @@ struct FrameContractReadbackTests {
         upstream.endEncoding()
         let results = GPUResultReadback<UInt8>()
         let value = try results.read(renderer: harness.renderer, commandBuffer: commands,
-                                     mode: MPSInferenceTiming.synchronous.resultDeliveryMode, frameNumber: 0) {
+                                     policy: MPSInferenceTiming.synchronous.executionPolicy, frameNumber: 0) {
             output.contents().load(as: UInt8.self)
         }
         #expect(value == 7)
@@ -177,8 +220,8 @@ private final class SightCompletionProbe: Node {
     override class var nodeExecutionMode: Node.ExecutionMode { .Consumer }
     override class var nodeTimeMode: Node.TimeMode { .None }
     override class var nodeDescription: String { "Tests the plugin completion adapter" }
-    override class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)] {
-        super.registerPorts(context: context) + [("output", NodePort<Int>(name: "Result", kind: .Outlet))]
+    override class func registerPorts() -> [(name: String, port: Fabric.Port)] {
+        super.registerPorts() + [("output", NodePort<Int>(name: "Result", kind: .Outlet))]
     }
     var output: NodePort<Int> { port(named: "output") }
     var timing = MPSInferenceTiming.asynchronous
@@ -237,8 +280,9 @@ extension FrameContractReadbackTests {
         let graph = Graph(context: harness.context)
         let iterator = IteratorNode(context: harness.context)
         iterator.inputIteratonCount.value = 4
-        let detector = MediaPipeHandDetectionNode(context: harness.context, mode: .multi,
-                                                 inferenceTiming: .asynchronous)
+        let detector = MediaPipeHandDetectionNode(context: harness.context,
+            settings: MPSDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue,
+                                           model: MPSModelSettings(precision: .highQuality, computeUnits: .gpuAndNeuralEngine, inferenceTiming: .asynchronous)))
         detector.inputImage.send(try harness.makeImage(width: 16, height: 16))
         iterator.subGraph.addNode(detector)
         graph.addNode(iterator)
@@ -246,21 +290,30 @@ extension FrameContractReadbackTests {
         try renderer.startExecution()
         defer { try? renderer.stopExecution() }
         try harness.execute(graph, frameNumber: 0)
-        #expect(detector.inferenceTiming == .asynchronous)
+        #expect(detector.modelSettings.inferenceTiming == .asynchronous)
         #expect(detector.outputDetectionCount.value == nil)
         try harness.execute(graph, frameNumber: 1)
         #expect(detector.outputDetectionCount.value != nil)
     }
 
-    @Test("Pose mask and landmarks use one deferred invocation without CPU mask readback")
+    @Test("An empty pose crop stays asynchronous and emits no skeleton or mask")
     func poseAsyncIterator() throws {
         let harness = try #require(GraphExecutionTestHarness())
         let graph = Graph(context: harness.context)
         let iterator = IteratorNode(context: harness.context)
         iterator.inputIteratonCount.value = 4
-        let pose = MediaPipePoseLandmarkNode(context: harness.context, modelSettings: .init(modelTier: .lite),
-                                             inferenceTiming: .asynchronous)
-        pose.inputImage.send(try harness.makeImage(width: 16, height: 16))
+        let pose = MediaPipePoseLandmarkNode(context: harness.context,
+            settings: MediaPipePoseLandmarkSettings(modelTier: .lite, precision: .highQuality, computeUnits: .gpuAndNeuralEngine, inferenceTiming: .asynchronous))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 16, height: 16, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let emptyImage = FabricImage.unmanaged(texture: try #require(harness.context.device.makeTexture(descriptor: descriptor)))
+        let black = [UInt8](repeating: 0, count: 16 * 16 * 4)
+        black.withUnsafeBytes { bytes in
+            emptyImage.texture.replace(region: MTLRegionMake2D(0, 0, 16, 16), mipmapLevel: 0,
+                withBytes: bytes.baseAddress!, bytesPerRow: 16 * 4)
+        }
+        pose.inputImage.send(emptyImage)
         iterator.subGraph.addNode(pose)
         graph.addNode(iterator)
         let renderer = harness.graphRenderer(for: graph)
@@ -269,9 +322,10 @@ extension FrameContractReadbackTests {
         try harness.execute(graph, frameNumber: 0)
         #expect(pose.outputSegmentationMask.value == nil)
         try harness.execute(graph, frameNumber: 1)
-        let mask = try #require(pose.outputSegmentationMask.value)
-        #expect(mask.texture.width == 16)
-        #expect(mask.texture.height == 16)
+        #expect(pose.modelSettings.inferenceTiming == .asynchronous)
+        #expect(pose.outputLandmarks.value == nil)
+        #expect(pose.outputLandmarksScene.value == nil)
+        #expect(pose.outputSegmentationMask.value == nil)
     }
 
     @Test("Plugin synchronous delivery remains visible in the current execution")
@@ -313,7 +367,7 @@ extension FrameContractReadbackTests {
         let harness = try #require(GraphExecutionTestHarness())
         let image = try harness.makeImage(width: 16, height: 16)
         let face = MediaPipeFaceLandmarkNode(context: harness.context,
-            outputSettings: .init(enableGeometry: true, enableTransform: true))
+            settings: MediaPipeFaceLandmarkSettings(enableGeometry: true, enableTransform: true, model: .defaults))
         face.outputLandmarks.send([.zero])
         face.outputLandmarksScene.send([.zero])
         face.outputGeometry?.send(BoxGeometry(context: harness.context, size: 1))
@@ -348,8 +402,8 @@ private final class AlternatingDetectionImage: Node {
     override class var nodeExecutionMode: Node.ExecutionMode { .Provider }
     override class var nodeTimeMode: Node.TimeMode { .None }
     override class var nodeDescription: String { "Tests missing per-iteration images" }
-    override class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)] {
-        super.registerPorts(context: context) + [("image", NodePort<FabricImage>(name: "Image", kind: .Outlet))]
+    override class func registerPorts() -> [(name: String, port: Fabric.Port)] {
+        super.registerPorts() + [("image", NodePort<FabricImage>(name: "Image", kind: .Outlet))]
     }
     var image: NodePort<FabricImage> { port(named: "image") }
     var source: FabricImage?
@@ -365,8 +419,8 @@ private final class DetectionCountCollector: Node {
     override class var nodeExecutionMode: Node.ExecutionMode { .Consumer }
     override class var nodeTimeMode: Node.TimeMode { .None }
     override class var nodeDescription: String { "Observes per-iteration delivery" }
-    override class func registerPorts(context: Context) -> [(name: String, port: Fabric.Port)] {
-        super.registerPorts(context: context) + [("count", NodePort<Int>(name: "Count", kind: .Inlet))]
+    override class func registerPorts() -> [(name: String, port: Fabric.Port)] {
+        super.registerPorts() + [("count", NodePort<Int>(name: "Count", kind: .Inlet))]
     }
     var count: NodePort<Int> { port(named: "count") }
     var observed: [Int?] = []
@@ -385,8 +439,9 @@ extension FrameContractReadbackTests {
         iterator.inputIteratonCount.value = 2
         let source = AlternatingDetectionImage(context: harness.context)
         source.source = try harness.makeImage(width: 16, height: 16)
-        let detector = MediaPipeHandDetectionNode(context: harness.context, mode: .multi,
-                                                 inferenceTiming: .asynchronous)
+        let detector = MediaPipeHandDetectionNode(context: harness.context,
+            settings: MPSDetectionSettings(strategy: MediaPipeDetectionMode.multi.rawValue,
+                                           model: MPSModelSettings(precision: .highQuality, computeUnits: .gpuAndNeuralEngine, inferenceTiming: .asynchronous)))
         let collector = DetectionCountCollector(context: harness.context)
         for node in [source, detector, collector] as [Node] { iterator.subGraph.addNode(node) }
         #expect(iterator.subGraph.connect(source.image, to: detector.inputImage) != nil)
